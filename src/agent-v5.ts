@@ -715,7 +715,7 @@ async function unwrapCalls(
     }
     if (c.name === 'exec_tools' && typeof c.args['code'] === 'string') {
       const subs = await extractExecToolsCalls(c.args['code'] as string)
-      if (subs.length === 0) continue
+      if (subs.length === 0) { unmatched.push('exec_tools'); continue }
       let matched = 0
       for (const sub of subs) {
         const declared = resolveDeclaredOrAlias(tools, sub.name)
@@ -1020,16 +1020,15 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
             return
           }
           if (finishReason === 'tool_calls' && parsedCalls.length > 0 && real.length === 0 && searches.length === 0) {
-            if (unmatched.length > 0) {
-              const names = [...new Set(unmatched)].join(', ')
-              emit('output', { response: `[当前客户端不支持桌面工具 ${names}，请改用已声明工具或直接以文字回复。]` })
-              if (aggUsage !== undefined) emit('token_usage', aggUsage)
-              emit('done', { finish_reason: 'stop' })
-              closed = true
-              controller.close()
-              return
-            }
-            emitError('Trae v5 called a tool this client did not declare', 'V5_UNDECLARED_TOOL')
+            const names = unmatched.length > 0
+              ? [...new Set(unmatched)].join(', ')
+              : parsedCalls.map((c) => c.name).filter(Boolean).join(', ')
+            emit('output', { response: `[当前客户端不支持桌面工具 ${names || 'unknown'}，请改用已声明工具或直接以文字回复。]` })
+            if (aggUsage !== undefined) emit('token_usage', aggUsage)
+            emit('done', { finish_reason: 'stop' })
+            closed = true
+            controller.close()
+            return
             closed = true
             controller.close()
             return
