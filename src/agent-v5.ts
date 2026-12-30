@@ -666,29 +666,42 @@ function adaptToolArgs(declared: V5Tool, args: Record<string, unknown>): Record<
 function adaptQuestionArgs(args: Record<string, unknown>, sourceName: string, targetName: string): Record<string, unknown> {
   if (String(sourceName) !== 'AskUserQuestion') return args
   const raw = Array.isArray(args['questions']) ? args['questions'] as unknown[] : (Array.isArray(args['question']) ? args['question'] as unknown[] : [])
-  const questions = raw.map((q) => {
+  const multiKey = targetName === 'question' ? 'multiple' : 'multiSelect'
+  const trim = (v: unknown, max: number) => String(v ?? '').trim().slice(0, max)
+  const questions = raw.slice(0, 4).map((q, idx) => {
     const item = q && typeof q === 'object' && !Array.isArray(q) ? q as Record<string, unknown> : { question: String(q ?? '') }
-    const opts = Array.isArray(item['options']) ? item['options'].map((o) => {
-      if (typeof o === 'string') return { label: o }
-      if (o && typeof o === 'object' && !Array.isArray(o)) {
-        const r = o as Record<string, unknown>
-        return { label: String(r['label'] ?? r['text'] ?? r['name'] ?? ''), ...(r['description'] !== undefined ? { description: String(r['description']) } : {}) }
-      }
-      return { label: String(o ?? '') }
-    }) : []
+    const seen = new Set<string>()
+    const opts = (Array.isArray(item['options']) ? item['options'] : []).slice(0, 4)
+      .map((o) => {
+        if (typeof o === 'string') return { label: trim(o, 4096), description: '' }
+        if (o && typeof o === 'object' && !Array.isArray(o)) {
+          const r = o as Record<string, unknown>
+          return { label: trim(r['label'] ?? r['text'] ?? r['name'] ?? '', 4096), description: trim(r['description'] ?? '', 4096) }
+        }
+        return { label: String(o ?? ''), description: '' }
+      })
+      .filter((o) => o.label !== '')
+      .map((o) => {
+        let label = o.label
+        while (seen.has(label)) label = `${label} (${seen.size + 1})`
+        seen.add(label)
+        return { label, description: o.description || ' ' }
+      })
+    if (opts.length < 2) opts.push({ label: '继续', description: ' ' })
+    const header = trim(item['header'] ?? '', 12) || `问题 ${idx + 1}`
     return {
-      question: String(item['question'] ?? item['text'] ?? item['title'] ?? ''),
-      ...(item['header'] !== undefined ? { header: String(item['header']) } : {}),
+      question: trim(item['question'] ?? item['text'] ?? item['title'] ?? '', 4096),
+      header,
       options: opts,
-      multiple: Boolean(item['multiple'] ?? item['multiSelect'] ?? false),
+      [multiKey]: Boolean(item['multiple'] ?? item['multiSelect'] ?? false),
     }
   })
-  const multiKey = targetName === 'question' ? 'multiple' : 'multiSelect'
-  const shaped = questions.map((q) => {
-    const { multiple, ...rest } = q
-    return { ...rest, [multiKey]: multiple }
-  })
-  return { questions: shaped }
+  if (questions.length === 0) {
+    questions.push({ question: '请确认下一步操作', header: '确认', options: [
+      { label: '继续', description: ' ' }, { label: '取消', description: ' ' },
+    ], [multiKey]: false })
+  }
+  return { questions }
 }
 const DESKTOP_TO_CLIENT_ALIAS: Readonly<Record<string, readonly string[]>> = {
   'exec_tools': ['bash', 'Shell', 'exec', 'exec_command', 'Bash'],

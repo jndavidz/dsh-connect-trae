@@ -636,29 +636,43 @@ function adaptToolArgs(declared, args) {
 function adaptQuestionArgs(args, sourceName, targetName) {
     if (String(sourceName) !== 'AskUserQuestion') return args;
     const raw = Array.isArray(args?.questions) ? args.questions : (Array.isArray(args?.question) ? args.question : []);
-    const questions = raw.map((q) => {
-        const item = q && typeof q === 'object' ? q : { question: String(q ?? '') };
-        const opts = Array.isArray(item.options) ? item.options.map((o) => {
-            if (typeof o === 'string') return { label: o };
-            if (o && typeof o === 'object') return {
-                label: String(o.label ?? o.text ?? o.name ?? ''),
-                ...(o.description !== undefined ? { description: String(o.description) } : {}),
-            };
-            return { label: String(o ?? '') };
-        }) : [];
-        return {
-            question: String(item.question ?? item.text ?? item.title ?? ''),
-            ...(item.header !== undefined ? { header: String(item.header) } : {}),
-            options: opts,
-            multiple: Boolean(item.multiple ?? item.multiSelect ?? false),
-        };
-    });
     const multiKey = targetName === 'question' ? 'multiple' : 'multiSelect';
-    const shaped = questions.map((q) => {
-        const { multiple, ...rest } = q;
-        return { ...rest, [multiKey]: multiple };
+    const trim = (v, max) => String(v ?? '').trim().slice(0, max);
+    const questions = raw.slice(0, 4).map((q, idx) => {
+        const item = q && typeof q === 'object' ? q : { question: String(q ?? '') };
+        const seen = new Set();
+        const opts = (Array.isArray(item.options) ? item.options : []).slice(0, 4)
+            .map((o) => {
+                if (typeof o === 'string') return { label: trim(o, 4096), description: '' };
+                if (o && typeof o === 'object') return {
+                    label: trim(o.label ?? o.text ?? o.name ?? '', 4096),
+                    description: trim(o.description ?? '', 4096),
+                };
+                return { label: String(o ?? ''), description: '' };
+            })
+            .filter((o) => o.label !== '')
+            .map((o) => {
+                let label = o.label;
+                while (seen.has(label)) label = `${label} (${seen.size + 1})`;
+                seen.add(label);
+                return { label, description: o.description || ' ' };
+            });
+        if (opts.length < 2) opts.push({ label: '继续', description: ' ' });
+        const header = trim(item.header ?? '', 12) || `问题 ${idx + 1}`;
+        const out = {
+            question: trim(item.question ?? item.text ?? item.title ?? '', 4096),
+            header,
+            options: opts,
+            [multiKey]: Boolean(item.multiple ?? item.multiSelect ?? false),
+        };
+        return out;
     });
-    return { questions: shaped };
+    if (questions.length === 0) {
+        questions.push({ question: '请确认下一步操作', header: '确认', options: [
+            { label: '继续', description: ' ' }, { label: '取消', description: ' ' },
+        ], [multiKey]: false });
+    }
+    return { questions };
 }
 const DESKTOP_TO_CLIENT_ALIAS = {
     'exec_tools': ['bash', 'Shell', 'exec', 'exec_command', 'Bash'],
