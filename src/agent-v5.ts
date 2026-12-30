@@ -591,6 +591,70 @@ interface ParsedCall {
   args: Record<string, unknown>
 }
 
+/** Desktop 3.4.46 exec_tools wraps a JS sandbox that calls `tools.<Name>({...})`.
+ *  Extract the inner tool calls without executing any code. */
+function extractExecToolsCalls(code: string): Array<{ name: string, args: Record<string, unknown> }> {
+  const out: Array<{ name: string, args: Record<string, unknown> }> = []
+  const re = /\btools\.([A-Za-z0-9_]+)\s*\(\s*(\{[\s\S]*?\})\s*\)/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(code)) !== null) {
+    let args: unknown
+    try {
+      args = JSON.parse(m[2].replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, '$1"$2":').replace(/,\s*}/g, '}'))
+    } catch { return [] }
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) return []
+    out.push({ name: m[1], args: args as Record<string, unknown> })
+  }
+  return out
+}
+/** Map desktop tool argument names onto the client tool's declared schema. */
+function adaptToolArgs(declared: V5Tool, args: Record<string, unknown>): Record<string, unknown> {
+  let schema: Record<string, unknown> = {}
+  try { schema = JSON.parse(declared.parameters || '{}') as Record<string, unknown> } catch {}
+  const props = schema['properties'] && typeof schema['properties'] === 'object'
+    ? Object.keys(schema['properties'] as Record<string, unknown>) : []
+  if (props.length === 0) return args
+  const aliases: Record<string, string[]> = {
+    command: ['command', 'cmd', 'script'], cmd: ['command', 'cmd'],
+    path: ['path', 'file_path', 'filePath', 'target'], file_path: ['file_path', 'path', 'filePath'],
+    pattern: ['pattern', 'query', 'regex'], content: ['content', 'text', 'data'],
+    old_string: ['old_string', 'oldText'], new_string: ['new_string', 'newText'],
+  }
+  const out: Record<string, unknown> = {}
+  for (const key of props) {
+    for (const c of aliases[key] ?? [key]) {
+      if (args[c] !== undefined) { out[key] = args[c]; break }
+    }
+  }
+  return Object.keys(out).length ? out : args
+}
+const DESKTOP_TO_CLIENT_ALIAS: Readonly<Record<string, readonly string[]>> = {
+  'exec_tools': ['bash', 'Shell', 'exec', 'exec_command', 'Bash'],
+  'exec_command': ['bash', 'Shell', 'exec', 'Bash'],
+  'Exec': ['bash', 'Shell', 'exec', 'Bash'],
+  'Shell': ['bash', 'Shell', 'exec', 'Bash'],
+  'RunCommand': ['bash', 'Shell', 'exec', 'Bash'],
+  'Read': ['read', 'Read', 'read_file'],
+  'ViewFiles': ['read', 'Read'],
+  'Write': ['write', 'Write'],
+  'Edit': ['edit', 'Edit'],
+  'MultiEdit': ['edit', 'Edit'],
+  'ApplyPatch': ['edit', 'Edit', 'write'],
+  'SearchReplace': ['edit', 'Edit'],
+  'Glob': ['glob', 'Glob'],
+  'LS': ['glob', 'Glob'],
+  'Grep': ['grep', 'Grep'],
+}
+function resolveDeclaredOrAlias(tools: Map<string, V5Tool>, raw: string): V5Tool | undefined {
+  const direct = resolveDeclared(tools, raw) ?? resolveDeclared(tools, raw.replace(/^client_/, ''))
+  if (direct !== undefined) return direct
+  for (const name of DESKTOP_TO_CLIENT_ALIAS[raw.trim()] ?? []) {
+    const hit = resolveDeclared(tools, name)
+    if (hit !== undefined) return hit
+  }
+  return undefined
+}
+
 function unwrapCalls(
   parsed: readonly ParsedCall[],
   tools: Map<string, V5Tool>,
@@ -603,6 +667,24 @@ function unwrapCalls(
       searches.push(c)
       continue
     }
+    if (c.name === 'exec_tools' && typeof c.args['code'] === 'string') {
+      const subs = extractExecToolsCalls(c.args['code'] as string)
+      if (subs.length === 0) { invalid += 1; continue }
+      let matched = 0
+      for (const sub of subs) {
+        const declared = resolveDeclaredOrAlias(tools, sub.name)
+        if (declared === undefined || TOOL_DISCOVERY.has(declared.name)) continue
+        realCalls.push({
+          index: realCalls.length,
+          id: c.id || `call_${randomBytes(8).toString('hex')}`,
+          type: 'function',
+          function: { name: declared.name, arguments: JSON.stringify(adaptToolArgs(declared, sub.args)) },
+        })
+        matched += 1
+      }
+      if (matched === 0) invalid += 1
+      continue
+    }
     if (c.name === 'DeferExecuteTool') {
       const tn = String(c.args['toolName'] ?? c.args['tool_name'] ?? c.args['name'] ?? '').trim()
       let params: unknown = c.args['params'] ?? c.args['arguments'] ?? c.args['input'] ?? c.args['args'] ?? {}
@@ -610,7 +692,7 @@ function unwrapCalls(
         try { params = JSON.parse(params) as unknown } catch { invalid += 1; continue }
       }
       if (params === null || typeof params !== 'object' || Array.isArray(params)) { invalid += 1; continue }
-      const declared = resolveDeclared(tools, tn) ?? resolveDeclared(tools, tn.replace(/^client_/, ''))
+      const declared = resolveDeclaredOrAlias(tools, tn)
       if (declared === undefined || TOOL_DISCOVERY.has(declared.name)) continue
       const resolvedArgs = params !== null && typeof params === 'object' && !Array.isArray(params)
         ? params as Record<string, unknown>
@@ -623,7 +705,7 @@ function unwrapCalls(
       })
       continue
     }
-    const declared = resolveDeclared(tools, c.name) ?? resolveDeclared(tools, c.name.replace(/^client_/, ''))
+    const declared = resolveDeclaredOrAlias(tools, c.name)
     if (declared === undefined || TOOL_DISCOVERY.has(declared.name)) continue
     realCalls.push({
       index: realCalls.length,
