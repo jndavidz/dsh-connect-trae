@@ -617,7 +617,7 @@ function adaptToolArgs(declared, args) {
 }
 /** Normalize desktop AskUserQuestion payload into OpenCode's `question` tool schema
  *  so CODEG renders the interactive elicitation card instead of a raw error. */
-function adaptQuestionArgs(args, sourceName) {
+function adaptQuestionArgs(args, sourceName, targetName) {
     if (String(sourceName) !== 'AskUserQuestion') return args;
     const raw = Array.isArray(args?.questions) ? args.questions : (Array.isArray(args?.question) ? args.question : []);
     const questions = raw.map((q) => {
@@ -637,7 +637,12 @@ function adaptQuestionArgs(args, sourceName) {
             multiple: Boolean(item.multiple ?? item.multiSelect ?? false),
         };
     });
-    return { questions };
+    const multiKey = targetName === 'question' ? 'multiple' : 'multiSelect';
+    const shaped = questions.map((q) => {
+        const { multiple, ...rest } = q;
+        return { ...rest, [multiKey]: multiple };
+    });
+    return { questions: shaped };
 }
 const DESKTOP_TO_CLIENT_ALIAS = {
     'exec_tools': ['bash', 'Shell', 'exec', 'exec_command', 'Bash'],
@@ -687,7 +692,7 @@ async function unwrapCalls(parsed, tools) {
                     index: realCalls.length,
                     id: c.id || `call_${randomBytes(8).toString('hex')}`,
                     type: 'function',
-                    function: { name: declared.name, arguments: JSON.stringify(adaptQuestionArgs(adaptToolArgs(declared, sub.args), sub.name)) },
+                    function: { name: declared.name, arguments: JSON.stringify(adaptQuestionArgs(adaptToolArgs(declared, sub.args), sub.name, declared.name)) },
                 });
                 matched += 1;
             }
@@ -731,7 +736,7 @@ async function unwrapCalls(parsed, tools) {
             index: realCalls.length,
             id: c.id || `call_${randomBytes(8).toString('hex')}`,
             type: 'function',
-            function: { name: declared.name, arguments: JSON.stringify(adaptQuestionArgs(c.args, c.name)) },
+            function: { name: declared.name, arguments: JSON.stringify(adaptQuestionArgs(c.args, c.name, declared.name)) },
         });
     }
     return { real: realCalls, searches, invalid, unmatched };
