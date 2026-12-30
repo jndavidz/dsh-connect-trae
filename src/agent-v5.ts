@@ -40,7 +40,11 @@ import {
 } from './agent-v3.ts'
 
 export const TRAE_AGENT_V5_PATH = '/api/agent/v5/generate'
-export const TRAE_AGENT_V5_CLIENT = { version: '3.4.44', code: '20261222' } as const
+export const TRAE_AGENT_V5_CLIENT = { version: '3.4.46', code: '20261224' } as const
+
+// Desktop Trae CN 3.4.46 complete built-in tool roster (capture-verified 2026-12-30).
+// Required for exec_tools host capability on DeepSeek-V4.1-Flash models.
+const DESKTOP_346_TOOL_LIST: readonly string[] = ["ApplyPatch", "AskUserQuestion", "CheckCommandStatus", "CreateSession", "DeleteFile", "Edit", "EnterPlanMode", "Exec", "ExternalMemory", "GenerateImage", "GenerateVideo", "GetDiagnostics", "Glob", "Grep", "LS", "ListMcpResourceTemplates", "ListMcpResources", "ListSessions", "ListTask", "MultiEdit", "NotebookEdit", "NotifyUser", "OpenPreview", "PureShowWidget", "Read", "ReadMcpResource", "ReadMediaFile", "ReadSession", "ReplyUser", "RequestAuthorization", "RunCommand", "Schedule", "SearchReplace", "Shell", "Skill", "StopCommand", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TodoWrite", "ViewFiles", "WebFetch", "WebSearch", "Write", "assistant_profile", "browser_click", "browser_connect_plugin", "browser_console_messages", "browser_drag", "browser_evaluate", "browser_fill", "browser_fill_form", "browser_get_attribute", "browser_get_bounding_box", "browser_get_input_value", "browser_handle_dialog", "browser_highlight", "browser_hover", "browser_is_checked", "browser_is_enabled", "browser_is_visible", "browser_lock", "browser_navigate", "browser_navigate_back", "browser_network_requests", "browser_press_key", "browser_repl", "browser_repl_reset", "browser_run_code", "browser_scroll", "browser_search", "browser_select_option", "browser_setup_builtin", "browser_setup_plugin", "browser_snapshot", "browser_tabs", "browser_take_screenshot", "browser_type", "browser_unlock", "browser_upload_file", "browser_wait_for", "create_goal", "create_session", "exec_command", "exec_tools", "finish", "fork_session", "get_goal", "list_archived_sessions", "list_assistant_resources", "list_machines", "list_projects", "list_sessions", "load_workspace_dependencies", "mcp_list_tools", "navigate_to_trae_page", "new_context", "open_in_trae", "read_session", "read_session_terminal", "request_user_input", "request_user_input_async", "run_mcp", "send_message_to_session", "set_session_archived", "set_session_title", "show_diff", "show_diff_fc", "trim_context", "update_goal", "update_plan", "view_image", "wait_sessions", "write_stdin", "Agent", "AgentStop", "CreateTask", "DeferExecuteTool", "SendMessage", "Task", "TaskOutput", "TaskStop", "close_agent", "followup_task", "list_agents", "send_message", "spawn_agent", "wait_agent"]
 
 const DEFAULT_BASE_KEY_HEX = '6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955'
 const STALL_MS = 120_000
@@ -501,7 +505,7 @@ function buildAgentV5BodyScaled(
 
   const cap = t['run_context']['capabilities']
   if (tools.size > 0) {
-    cap['available_tool_list'] = ['ToolSearch', 'DeferExecuteTool']
+    cap['available_tool_list'] = [...DESKTOP_346_TOOL_LIST]
     cap['mcp_tool_names'] = { client: [...tools.keys()] }
     cap['mcp_tools'] = [{
       server_name: 'client',
@@ -513,7 +517,7 @@ function buildAgentV5BodyScaled(
       })),
     }]
   } else {
-    cap['available_tool_list'] = []
+    cap['available_tool_list'] = [...DESKTOP_346_TOOL_LIST]
     cap['mcp_tool_names'] = {}
     cap['mcp_tools'] = []
   }
