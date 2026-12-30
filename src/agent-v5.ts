@@ -505,7 +505,7 @@ function buildAgentV5BodyScaled(
 
   const cap = t['run_context']['capabilities']
   if (tools.size > 0) {
-    cap['available_tool_list'] = [...DESKTOP_346_TOOL_LIST]
+    cap['available_tool_list'] = [...DESKTOP_346_TOOL_LIST, ...tools.keys()]
     cap['mcp_tool_names'] = { client: [...tools.keys()] }
     cap['mcp_tools'] = [{
       server_name: 'client',
