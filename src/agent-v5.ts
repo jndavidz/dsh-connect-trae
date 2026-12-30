@@ -663,6 +663,23 @@ function adaptToolArgs(declared: V5Tool, args: Record<string, unknown>): Record<
 }
 /** Normalize desktop AskUserQuestion payload into OpenCode's `question` tool schema
  *  so CODEG renders the interactive elicitation card instead of a raw error. */
+/** Fallback for exec_tools code that cannot be statically decomposed into client tools:
+ *  execute the JS sandbox in the client's `shell` with a minimal tools/text shim. */
+function buildExecShimCommand(code: string): string {
+  const shim = [
+    "const {execSync}=require('node:child_process');",
+    "const fs=require('node:fs');",
+    "const text=(...a)=>console.log(a.map(x=>typeof x==='string'?x:JSON.stringify(x)).join(' '));",
+    "const tools=new Proxy({},{get:(_,name)=>async(args={})=>{",
+    " const n=String(name); const a=args&&typeof args==='object'?args:{};",
+    " if(/^(Shell|Exec|RunCommand|exec_command|exec_tools)$/i.test(n)) return execSync(a.command||a.cmd||a.code||String(args),{encoding:'utf8',stdio:['ignore','pipe','pipe']});",
+    " if(/^(Read|ViewFiles)$/i.test(n)) return fs.readFileSync(a.path||a.file_path,'utf8');",
+    " if(/^Write$/i.test(n)) { fs.writeFileSync(a.path||a.file_path,a.content||''); return ''; }",
+    " return ''; }});",
+  ].join('')
+  const body = shim + '\n(async () => {\n' + code + '\n})().catch(e => { console.error(e); process.exit(1); });\n'
+  return `node -e ${JSON.stringify(body)}`
+}
 function adaptQuestionArgs(args: Record<string, unknown>, sourceName: string, targetName: string): Record<string, unknown> {
   if (String(sourceName) !== 'AskUserQuestion') return args
   const raw = Array.isArray(args['questions']) ? args['questions'] as unknown[] : (Array.isArray(args['question']) ? args['question'] as unknown[] : [])
@@ -748,7 +765,20 @@ async function unwrapCalls(
     }
     if (c.name === 'exec_tools' && typeof c.args['code'] === 'string') {
       const subs = await extractExecToolsCalls(c.args['code'] as string)
-      if (subs.length === 0) { unmatched.push('exec_tools'); continue }
+      if (subs.length === 0) {
+        const shellTool = resolveDeclared(tools, 'shell') ?? resolveDeclared(tools, 'bash') ?? resolveDeclared(tools, 'Shell')
+        if (shellTool !== undefined && String(c.args['code']).trim() !== '') {
+          const cmd = buildExecShimCommand(String(c.args['code']))
+          realCalls.push({
+            index: realCalls.length,
+            id: c.id || `call_${randomBytes(8).toString('hex')}`,
+            type: 'function',
+            function: { name: shellTool.name, arguments: JSON.stringify(adaptToolArgs(shellTool, { command: cmd })) },
+          })
+          continue
+        }
+        unmatched.push('exec_tools'); continue
+      }
       let matched = 0
       for (const sub of subs) {
         const declared = resolveDeclaredOrAlias(tools, sub.name)
