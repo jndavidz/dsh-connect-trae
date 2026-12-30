@@ -60,6 +60,7 @@ export type { TraeIdentity, TraeDeviceKeyPair } from '../../src/identity.ts'
 export {
   buildAgentV5Body,
   buildAgentV5Headers,
+  buildAgentV5ToolResultBody,
   estimateV5Tokens,
   runTraeAgentV5Chat,
   sealAgentV5Body,
@@ -68,6 +69,7 @@ export {
   unsealAgentV5BodyForTest,
   V5_INPUT_TOKEN_BUDGET,
 } from '../../src/agent-v5.ts'
+export type { V5ContinuationIds, V5ToolResultItem, V5TurnIds } from '../../src/agent-v5.ts'
 
 // agent-v3 (AES-256-GCM sealing, task body, image upload, SSE translation).
 export {

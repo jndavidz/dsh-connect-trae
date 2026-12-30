@@ -22,8 +22,8 @@
  *
  * @module dsh-connect-trae/agent-v5
  */
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import vm from 'node:vm';
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { identityHeaders } from "./identity.js";
 import { traeEndpoint } from "./protocol.js";
 import { REGION_GATEWAYS } from "./region.js";
@@ -33,6 +33,9 @@ import { normalizeTraeToolSchema } from "./raw-chat.js";
 import { AgentV3ImageError, currentTurnImages, uploadAgentV3Image, } from "./agent-v3.js";
 export const TRAE_AGENT_V5_PATH = '/api/agent/v5/generate';
 export const TRAE_AGENT_V5_CLIENT = { version: '3.4.46', code: '20261224' };
+// Desktop Trae CN 3.4.46 complete built-in tool roster (capture-verified 2026-12-30).
+// Required for exec_tools host capability on DeepSeek-V4.1-Flash models.
+const DESKTOP_346_TOOL_LIST = ["ApplyPatch", "AskUserQuestion", "CheckCommandStatus", "CreateSession", "DeleteFile", "Edit", "EnterPlanMode", "Exec", "ExternalMemory", "GenerateImage", "GenerateVideo", "GetDiagnostics", "Glob", "Grep", "LS", "ListMcpResourceTemplates", "ListMcpResources", "ListSessions", "ListTask", "MultiEdit", "NotebookEdit", "NotifyUser", "OpenPreview", "PureShowWidget", "Read", "ReadMcpResource", "ReadMediaFile", "ReadSession", "ReplyUser", "RequestAuthorization", "RunCommand", "Schedule", "SearchReplace", "Shell", "Skill", "StopCommand", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TodoWrite", "ViewFiles", "WebFetch", "WebSearch", "Write", "assistant_profile", "browser_click", "browser_connect_plugin", "browser_console_messages", "browser_drag", "browser_evaluate", "browser_fill", "browser_fill_form", "browser_get_attribute", "browser_get_bounding_box", "browser_get_input_value", "browser_handle_dialog", "browser_highlight", "browser_hover", "browser_is_checked", "browser_is_enabled", "browser_is_visible", "browser_lock", "browser_navigate", "browser_navigate_back", "browser_network_requests", "browser_press_key", "browser_repl", "browser_repl_reset", "browser_run_code", "browser_scroll", "browser_search", "browser_select_option", "browser_setup_builtin", "browser_setup_plugin", "browser_snapshot", "browser_tabs", "browser_take_screenshot", "browser_type", "browser_unlock", "browser_upload_file", "browser_wait_for", "create_goal", "create_session", "exec_command", "exec_tools", "finish", "fork_session", "get_goal", "list_archived_sessions", "list_assistant_resources", "list_machines", "list_projects", "list_sessions", "load_workspace_dependencies", "mcp_list_tools", "navigate_to_trae_page", "new_context", "open_in_trae", "read_session", "read_session_terminal", "request_user_input", "request_user_input_async", "run_mcp", "send_message_to_session", "set_session_archived", "set_session_title", "show_diff", "show_diff_fc", "trim_context", "update_goal", "update_plan", "view_image", "wait_sessions", "write_stdin", "Agent", "AgentStop", "CreateTask", "DeferExecuteTool", "SendMessage", "Task", "TaskOutput", "TaskStop", "close_agent", "followup_task", "list_agents", "send_message", "spawn_agent", "wait_agent"];
 const DEFAULT_BASE_KEY_HEX = '6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955';
 const STALL_MS = 120_000;
 const PROGRESS_EVENTS = new Set([
@@ -386,6 +389,23 @@ function flattenForV5(messages) {
     }
     return system.length > 0 ? `${system.join('\n\n')}\n\n${prompt}` : prompt;
 }
+/** Canonical model id for the wire (alias table + `trae-cn/` prefix strip). */
+function v5ModelName(model) {
+    const rawModel = model.trim().replace(/^trae-cn\//i, '');
+    return V5_MODEL_ALIAS[rawModel] ?? rawModel;
+}
+/**
+ * Reasoning effort v5 accepts for this request.
+ *
+ * v5 only takes `extra_high` where the model advertises `xhigh`/`max`, but this
+ * transport is handed a model *id*, not a capability record, so the capability
+ * list is unknown here and `extra_high` degrades to `high` — the behaviour every
+ * production call has had since the model parameter became a string.
+ */
+function v5EffortLevel(payload) {
+    const effort = effortLevel(payload['reasoning_effort']);
+    return effort === 'extra_high' ? 'high' : effort;
+}
 function effortLevel(effort) {
     switch (String(effort ?? '').toLowerCase()) {
         case 'high':
@@ -412,44 +432,252 @@ function beijingClock(now = new Date()) {
         stamp: `${p['year']}${p['month']}${p['day']} ${hh}:${p['minute']}:${p['second']}, ${p['weekday']}`,
     };
 }
+/**
+ * Read `payload.v5_session`, or `undefined` when the request is not a desktop
+ * session turn.
+ *
+ * A body without the field is the DSH direct path and must keep producing the
+ * pre-session body byte for byte; a field that does not match the contract is
+ * treated the same way, because silently half-applying it would send a mix of
+ * two capture shapes that no client ever sends.
+ */
+function desktopSessionOf(payload) {
+    const raw = asRecord(payload['v5_session']);
+    if (raw === undefined)
+        return undefined;
+    const kind = String(raw['kind'] ?? '');
+    if (String(raw['mode'] ?? '') !== 'desktop' || (kind !== 'user' && kind !== 'tool'))
+        return undefined;
+    const conversationId = String(raw['conversationId'] ?? '').trim();
+    if (conversationId === '')
+        return undefined;
+    const contextRaw = raw['contextId'];
+    const historyIdList = [];
+    if (Array.isArray(raw['historyIdList'])) {
+        for (const id of raw['historyIdList'])
+            if (typeof id === 'string' && id !== '')
+                historyIdList.push(id);
+    }
+    const toolResults = [];
+    if (Array.isArray(raw['toolResults'])) {
+        for (const item of raw['toolResults']) {
+            const record = asRecord(item);
+            if (record === undefined)
+                continue;
+            const toolCallId = String(record['toolCallId'] ?? '');
+            const name = String(record['name'] ?? '');
+            if (toolCallId === '' || name === '')
+                continue;
+            toolResults.push({
+                toolCallId,
+                name,
+                content: typeof record['content'] === 'string' ? record['content'] : JSON.stringify(record['content'] ?? ''),
+            });
+        }
+    }
+    return {
+        kind,
+        conversationId,
+        userMessageId: String(raw['userMessageId'] ?? '').trim(),
+        agentRunId: String(raw['agentRunId'] ?? '').trim(),
+        contextId: typeof contextRaw === 'string' && contextRaw.trim() !== '' ? contextRaw.trim() : null,
+        historyIdList,
+        userText: typeof raw['userText'] === 'string' ? raw['userText'] : '',
+        toolResults,
+    };
+}
+function mintedOr(value, mint) {
+    return value === undefined || value === '' ? mint() : value;
+}
+/** `turn` of a body this module built; the fallback ids only guard junk input. */
+function turnIdsOf(baseTurn) {
+    const turn = asRecord(baseTurn['turn']) ?? {};
+    return {
+        user_message_id: String(turn['user_message_id'] ?? ''),
+        conversation_id: String(turn['conversation_id'] ?? ''),
+        agent_run_id: String(turn['agent_run_id'] ?? ''),
+    };
+}
+/** Deep clone of the captured template, so concurrent turns never share mutation. */
+function v5TemplateBody() {
+    return JSON.parse(JSON.stringify(TRAE_AGENT_V5_TEMPLATE));
+}
+/**
+ * Model + effort the desktop client stamps on every turn.
+ *
+ * A continuation has to replay the same `options`/`turn_context`/`render_state`
+ * as its user turn, so both paths start from the same template and apply the
+ * same two overrides here.
+ */
+function v5TurnScaffolding(payload, model) {
+    const body = v5TemplateBody();
+    const cfg = v5ModelName(model);
+    const agent = body['run_context']['agent'];
+    agent['model_name'] = cfg;
+    agent['config_name'] = cfg;
+    body['options']['reasoning_effort_level'] = v5EffortLevel(payload);
+    return body;
+}
+/**
+ * The single constructor of a v5 `tool_results` continuation body.
+ *
+ * Both continuation paths go through it: the internal ToolSearch loop in
+ * `translateV5Response` and an external gateway-driven tool turn
+ * (`payload.v5_session.kind === 'tool'`). The shape is capture-derived (11
+ * top-level keys, `context_id` instead of `run_context`, ~4.8KB), so a second
+ * copy of this literal would drift the moment one side is touched.
+ *
+ * `baseTurn` supplies the five sections the desktop client replays unchanged.
+ * That is why a continuation can be rebuilt from the static template on the
+ * next HTTP request instead of being persisted.
+ */
+export function buildAgentV5ToolResultBody(baseTurn, ids, toolResults) {
+    return {
+        context_id: ids.contextId,
+        history_id_list: [...ids.historyIdList],
+        input: {
+            tool_results: {
+                results: toolResults.map(item => ({
+                    tool_call_id: item.toolCallId,
+                    tool_name: item.name,
+                    status: 'success',
+                    content: item.content,
+                    is_truncated: false,
+                })),
+                materials: { goal: { reason: 4 }, session_initial_items: null },
+            },
+        },
+        turn_context: baseTurn['turn_context'],
+        options: baseTurn['options'],
+        render_state: baseTurn['render_state'],
+        turn: ids.turn,
+        biz_context: baseTurn['biz_context'],
+        compaction_capabilities: baseTurn['compaction_capabilities'],
+        output_length_recovery_supported: true,
+        trustlayer_context: {},
+    };
+}
+/** System/developer instructions as text, trimmed, in message order. */
+function systemInstructionsOf(messages) {
+    const images = { count: 0 };
+    const system = [];
+    for (const raw of messages) {
+        const message = asRecord(raw);
+        if (message === undefined)
+            continue;
+        const role = String(message['role'] ?? 'user').toLowerCase();
+        if (role !== 'system' && role !== 'developer')
+            continue;
+        const text = textOfContent(message['content'], images, false).trim();
+        if (text !== '')
+            system.push(text);
+    }
+    return system;
+}
+/**
+ * The prompt a session user turn sends.
+ *
+ * The FIRST turn of a conversation also carries the client's system
+ * instructions. The gateway is an OpenAI-compatible front door and callers keep
+ * their tool-use rules in `system`; dropping them would silently change how the
+ * model behaves. A continuation does not repeat them — v5 already holds them in
+ * the consumed history prefix and the desktop client only sends the new user
+ * input. `historyIdList` is the only "not the first turn" signal available, so
+ * that is what decides it.
+ */
+function sessionPromptOf(session, messages) {
+    if (session.historyIdList.length > 0)
+        return session.userText;
+    const system = systemInstructionsOf(messages);
+    return system.length === 0 ? session.userText : `${system.join('\n\n')}\n\n${session.userText}`;
+}
+/**
+ * Map one request onto the captured shapes, and decide degradation here and
+ * nowhere else.
+ *
+ * Shape and reported state are derived from the same value, so they cannot
+ * disagree: a replayed round keeps the session ids and reports `session`, a
+ * degraded round forks (fresh ids, empty history) and reports the reason.
+ */
+function planV5SessionTurn(session, rawMessages, imageIds, budget) {
+    if (session === undefined)
+        return { mode: 'none' };
+    if (session.kind === 'tool') {
+        // A continuation without its context/ids cannot be bound to the
+        // conversation; guessing one is worse than a fork the gateway is told about.
+        if (session.contextId === null || session.userMessageId === '' || session.agentRunId === '') {
+            return { mode: 'degraded', reason: 'tool_without_context' };
+        }
+        return {
+            mode: 'tool',
+            ids: {
+                contextId: session.contextId,
+                historyIdList: session.historyIdList,
+                turn: {
+                    user_message_id: session.userMessageId,
+                    conversation_id: session.conversationId,
+                    agent_run_id: session.agentRunId,
+                },
+            },
+            toolResults: session.toolResults,
+        };
+    }
+    // Session text is never rewritten, so an uploaded image could not be
+    // referenced by an `[Image #n]` marker: degrade to the flattened transcript,
+    // which renders those markers.
+    if (imageIds.length > 0)
+        return { mode: 'degraded', reason: 'images' };
+    const prompt = sessionPromptOf(session, rawMessages);
+    // v5 refuses a prompt over the compaction budget with 4026 instead of
+    // clipping it, so the budget guard degrades to the clipped legacy body.
+    if (estimateV5Tokens(prompt) > budget)
+        return { mode: 'degraded', reason: 'over_budget' };
+    return { mode: 'user', session, prompt };
+}
 /** Build the unsealed v5 request body. */
 function buildAgentV5BodyWithBudgetScale(payload, model, credential, identity, imageIds, scale = 1) {
     return buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, scale);
 }
 export function buildAgentV5Body(payload, model, credential, identity, imageIds) {
-    return buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, 1);
+    return buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, 1).body;
 }
 function buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, scale) {
     void credential;
-    const rawModel = model.trim().replace(/^trae-cn\//i, '');
-    const cfg = V5_MODEL_ALIAS[rawModel] ?? rawModel;
     const rawMessages = Array.isArray(payload['messages']) ? payload['messages'] : [];
     const tools = declaredToolsOf(payload);
     // Reserve room for tool schemas (JSON is token-dense); stay under 180k tokens.
     const toolChars = JSON.stringify([...tools.values()]).length;
     const budget = Math.max(4_000, Math.round(Math.max(Math.ceil(V5_INPUT_TOKEN_BUDGET / 4), V5_INPUT_TOKEN_BUDGET - Math.ceil(toolChars * 0.35) - imageIds.length * 1_024 - 200) * scale));
-    const prompt = fitPromptBudget(rawMessages, flattenForV5(rawMessages), budget);
+    const plan = planV5SessionTurn(desktopSessionOf(payload), rawMessages, imageIds, budget);
+    // Desktop tool round: `context_id` instead of `run_context`, the previous
+    // turn's three ids, no prompt.
+    if (plan.mode === 'tool') {
+        return {
+            body: buildAgentV5ToolResultBody(v5TurnScaffolding(payload, model), plan.ids, plan.toolResults),
+            sessionEcho: { kind: 'session' },
+        };
+    }
+    const sessionUser = plan.mode === 'user' ? plan.session : undefined;
+    // ONE source for the prompt: `input.user_message.messages[0].text_content`,
+    // `render_context.variables.input` and `raw_input` are all this value. Writing
+    // the flattened text into the variables while the messages carry the session
+    // text is the exact corruption this single binding prevents.
+    const prompt = plan.mode === 'user'
+        ? plan.prompt
+        : fitPromptBudget(rawMessages, flattenForV5(rawMessages), budget);
     // Budget clipping may remove an image marker from a long current-turn
     // message. Append only the image ids whose markers survived, preserving their
     // original numbers so the model never sees an orphan or mislabelled image.
     const retainedImageIds = [...prompt.matchAll(/\[Image #(\d+)\]/gu)]
         .map(match => imageIds[Number(match[1]) - 1])
         .filter((id) => id !== undefined);
-    // Deep clone the embedded template so concurrent turns never share mutation.
-    const t = JSON.parse(JSON.stringify(TRAE_AGENT_V5_TEMPLATE));
-    const umid = randomBytes(12).toString('hex');
+    const t = v5TurnScaffolding(payload, model);
+    const umid = mintedOr(sessionUser?.userMessageId, () => randomBytes(12).toString('hex'));
     t['turn'] = {
         user_message_id: umid,
-        conversation_id: randomUUID().replaceAll('-', ''),
-        agent_run_id: `arun_${randomBytes(10).toString('hex')}`,
+        conversation_id: sessionUser?.conversationId ?? randomUUID().replaceAll('-', ''),
+        agent_run_id: mintedOr(sessionUser?.agentRunId, () => `arun_${randomBytes(10).toString('hex')}`),
     };
-    const agent = t['run_context']['agent'];
-    agent['model_name'] = cfg;
-    agent['config_name'] = cfg;
-    const supportedEfforts = model?.reasoning?.supported ?? [];
-    let wireEffort = effortLevel(payload['reasoning_effort']);
-    if (wireEffort === 'extra_high' && !supportedEfforts.includes('xhigh') && !supportedEfforts.includes('max')) wireEffort = 'high';
-    t['options']['reasoning_effort_level'] = wireEffort;
     const um = t['input']['user_message'];
     um['messages'] = [
         { type: 'text', text_content: prompt },
@@ -458,7 +686,9 @@ function buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, 
     um['skill_list_changed'] = false;
     um['materials']['chat_memory_context'] = { user_profile: null, project_memory: null, recent_topics: [] };
     um['materials']['session_initial_items'] = null;
-    t['history_id_list'] = [];
+    // Strict arrival order, never re-sorted: v5 treats the list as the consumed
+    // server-side history prefix.
+    t['history_id_list'] = sessionUser === undefined ? [] : [...sessionUser.historyIdList];
     const rc = t['run_context']['base_render_context']['render_context'];
     const variables = JSON.parse(String(rc['variables']));
     const clock = beijingClock();
@@ -478,7 +708,7 @@ function buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, 
     rc['variables'] = JSON.stringify(variables);
     const cap = t['run_context']['capabilities'];
     if (tools.size > 0) {
-        cap['available_tool_list'] = ['ToolSearch', 'DeferExecuteTool'];
+        cap['available_tool_list'] = [...DESKTOP_346_TOOL_LIST, ...tools.keys()];
         cap['mcp_tool_names'] = { client: [...tools.keys()] };
         cap['mcp_tools'] = [{
                 server_name: 'client',
@@ -491,12 +721,16 @@ function buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, 
             }];
     }
     else {
-        cap['available_tool_list'] = [];
+        cap['available_tool_list'] = [...DESKTOP_346_TOOL_LIST];
         cap['mcp_tool_names'] = {};
         cap['mcp_tools'] = [];
     }
-    t['run_context']['capabilities']['available_tool_list'] = [...(["ApplyPatch", "AskUserQuestion", "CheckCommandStatus", "CreateSession", "DeleteFile", "Edit", "EnterPlanMode", "Exec", "ExternalMemory", "GenerateImage", "GenerateVideo", "GetDiagnostics", "Glob", "Grep", "LS", "ListMcpResourceTemplates", "ListMcpResources", "ListSessions", "ListTask", "MultiEdit", "NotebookEdit", "NotifyUser", "OpenPreview", "PureShowWidget", "Read", "ReadMcpResource", "ReadMediaFile", "ReadSession", "ReplyUser", "RequestAuthorization", "RunCommand", "Schedule", "SearchReplace", "Shell", "Skill", "StopCommand", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TodoWrite", "ViewFiles", "WebFetch", "WebSearch", "Write", "assistant_profile", "browser_click", "browser_connect_plugin", "browser_console_messages", "browser_drag", "browser_evaluate", "browser_fill", "browser_fill_form", "browser_get_attribute", "browser_get_bounding_box", "browser_get_input_value", "browser_handle_dialog", "browser_highlight", "browser_hover", "browser_is_checked", "browser_is_enabled", "browser_is_visible", "browser_lock", "browser_navigate", "browser_navigate_back", "browser_network_requests", "browser_press_key", "browser_repl", "browser_repl_reset", "browser_run_code", "browser_scroll", "browser_search", "browser_select_option", "browser_setup_builtin", "browser_setup_plugin", "browser_snapshot", "browser_tabs", "browser_take_screenshot", "browser_type", "browser_unlock", "browser_upload_file", "browser_wait_for", "create_goal", "create_session", "exec_command", "exec_tools", "finish", "fork_session", "get_goal", "list_archived_sessions", "list_assistant_resources", "list_machines", "list_projects", "list_sessions", "load_workspace_dependencies", "mcp_list_tools", "navigate_to_trae_page", "new_context", "open_in_trae", "read_session", "read_session_terminal", "request_user_input", "request_user_input_async", "run_mcp", "send_message_to_session", "set_session_archived", "set_session_title", "show_diff", "show_diff_fc", "trim_context", "update_goal", "update_plan", "view_image", "wait_sessions", "write_stdin", "Agent", "AgentStop", "CreateTask", "DeferExecuteTool", "SendMessage", "Task", "TaskOutput", "TaskStop", "close_agent", "followup_task", "list_agents", "send_message", "spawn_agent", "wait_agent"]), ...[...(payload['tools']||[])].map(x=>((x.function||x).name)).filter(Boolean)];
-    return t;
+    return {
+        body: t,
+        sessionEcho: plan.mode === 'none'
+            ? undefined
+            : plan.mode === 'degraded' ? { kind: 'degraded', reason: plan.reason } : { kind: 'session' },
+    };
 }
 function toolSearchResultText(names, tools) {
     const list = Array.isArray(names) ? names : [names];
@@ -566,43 +800,58 @@ function mergeToolArgs(pieces) {
     // run a tool with missing parameters, so the call is discarded below.
     return completePieces === effective.length ? out : undefined;
 }
+/** Desktop 3.4.46 exec_tools wraps a JS sandbox that calls `tools.<Name>({...})`.
+ *  Intercept every `tools.*` call inside an isolated vm without executing real IO. */
 async function extractExecToolsCalls(code) {
     const recorded = [];
     const sandbox = {
         tools: new Proxy({}, { get: (_t, name) => (...args) => {
-            recorded.push({ name: String(name), args: (args[0] && typeof args[0] === 'object') ? args[0] : {} });
-            return Promise.resolve({});
-        }}),
-        text: () => {}, print: () => {},
-        console: { log: () => {}, warn: () => {}, error: () => {} },
+                recorded.push({ name: String(name), args: (args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])) ? args[0] : {} });
+                return Promise.resolve({});
+            } }),
+        text: () => { }, print: () => { },
+        console: { log: () => { }, warn: () => { }, error: () => { } },
     };
     try {
         const script = new vm.Script(`(async () => {\n${code}\n})()`);
         await script.runInNewContext(sandbox, { timeout: 100 });
     }
-    catch {}
-    if (recorded.length) return recorded;
+    catch { /* sandbox is best-effort; fall back to syntactic extraction */ }
+    if (recorded.length > 0)
+        return recorded;
     const out = [];
     const re = /\btools\.([A-Za-z0-9_]+)\s*\(\s*(\{[\s\S]*?\})\s*\)/g;
     let m;
     while ((m = re.exec(code)) !== null) {
+        const subName = m[1];
+        const argsText = m[2];
+        if (subName === undefined || argsText === undefined)
+            return out;
         let args;
         try {
-            args = JSON.parse(m[2].replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, '$1"$2":').replace(/,\s*}/g, '}'));
+            args = JSON.parse(argsText.replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, '$1"$2":').replace(/,\s*}/g, '}'));
         }
-        catch { return out; }
-        if (!args || typeof args !== 'object' || Array.isArray(args)) return out;
-        out.push({ name: m[1], args });
+        catch {
+            return out;
+        }
+        if (args === null || typeof args !== 'object' || Array.isArray(args))
+            return out;
+        out.push({ name: subName, args: args });
     }
     return out;
 }
 function adaptToolArgs(declared, args) {
     let schema = {};
-    try { schema = JSON.parse(declared.parameters || '{}'); } catch {}
-    const props = schema.properties && typeof schema.properties === 'object' ? Object.keys(schema.properties) : [];
-    if (props.length === 0) return args;
+    try {
+        schema = JSON.parse(declared.parameters || '{}');
+    }
+    catch { }
+    const props = schema['properties'] && typeof schema['properties'] === 'object'
+        ? Object.keys(schema['properties']) : [];
+    if (props.length === 0)
+        return args;
     const src = args && typeof args === 'object' ? args : {};
-    const norm = (k) => String(k).replace(/_([a-z0-9])/g, (_m, c) => c.toUpperCase());
+    const norm = (k) => k.replace(/_([a-z0-9])/g, (_m, c) => c.toUpperCase());
     const byNorm = new Map();
     for (const [k, v] of Object.entries(src)) {
         byNorm.set(k, v);
@@ -622,17 +871,33 @@ function adaptToolArgs(declared, args) {
     };
     const out = {};
     for (const key of props) {
-        if (src[key] !== undefined) { out[key] = src[key]; continue; }
+        if (src[key] !== undefined) {
+            out[key] = src[key];
+            continue;
+        }
         const nk = norm(key);
-        if (byNorm.has(nk)) { out[key] = byNorm.get(nk); continue; }
-        for (const c of aliases[key] || [key]) {
+        if (byNorm.has(nk)) {
+            out[key] = byNorm.get(nk);
+            continue;
+        }
+        for (const c of aliases[key] ?? [key]) {
             const cn = norm(c);
-            if (byNorm.has(c)) { out[key] = byNorm.get(c); break; }
-            if (byNorm.has(cn)) { out[key] = byNorm.get(cn); break; }
+            if (byNorm.has(c)) {
+                out[key] = byNorm.get(c);
+                break;
+            }
+            if (byNorm.has(cn)) {
+                out[key] = byNorm.get(cn);
+                break;
+            }
         }
     }
     return Object.keys(out).length ? out : src;
 }
+/** Normalize desktop AskUserQuestion payload into OpenCode's `question` tool schema
+ *  so CODEG renders the interactive elicitation card instead of a raw error. */
+/** Fallback for exec_tools code that cannot be statically decomposed into client tools:
+ *  execute the JS sandbox in the client's `shell` with a minimal tools/text shim. */
 function buildExecShimCommand(code) {
     const shim = [
         "const {execSync}=require('node:child_process');",
@@ -650,45 +915,48 @@ function buildExecShimCommand(code) {
     return `node -e "eval(Buffer.from('${b64}','base64').toString('utf8'))"`;
 }
 function adaptQuestionArgs(args, sourceName, targetName) {
-    if (String(sourceName) !== 'AskUserQuestion') return args;
-    const raw = Array.isArray(args?.questions) ? args.questions : (Array.isArray(args?.question) ? args.question : []);
+    if (String(sourceName) !== 'AskUserQuestion')
+        return args;
+    const raw = Array.isArray(args['questions']) ? args['questions'] : (Array.isArray(args['question']) ? args['question'] : []);
     const multiKey = targetName === 'question' ? 'multiple' : 'multiSelect';
     const trim = (v, max) => String(v ?? '').trim().slice(0, max);
     // CODEG's interactive card renders only the first question reliably; its own
     // ask_user_question prompt also says "Ask at most one question".
     const questions = raw.slice(0, 1).map((q, idx) => {
-        const item = q && typeof q === 'object' ? q : { question: String(q ?? '') };
+        const item = q && typeof q === 'object' && !Array.isArray(q) ? q : { question: String(q ?? '') };
         const seen = new Set();
-        const opts = (Array.isArray(item.options) ? item.options : []).slice(0, 4)
+        const opts = (Array.isArray(item['options']) ? item['options'] : []).slice(0, 4)
             .map((o) => {
-                if (typeof o === 'string') return { label: trim(o, 4096), description: '' };
-                if (o && typeof o === 'object') return {
-                    label: trim(o.label ?? o.text ?? o.name ?? '', 4096),
-                    description: trim(o.description ?? '', 4096),
-                };
-                return { label: String(o ?? ''), description: '' };
-            })
+            if (typeof o === 'string')
+                return { label: trim(o, 4096), description: '' };
+            if (o && typeof o === 'object' && !Array.isArray(o)) {
+                const r = o;
+                return { label: trim(r['label'] ?? r['text'] ?? r['name'] ?? '', 4096), description: trim(r['description'] ?? '', 4096) };
+            }
+            return { label: String(o ?? ''), description: '' };
+        })
             .filter((o) => o.label !== '')
             .map((o) => {
-                let label = o.label;
-                while (seen.has(label)) label = `${label} (${seen.size + 1})`;
-                seen.add(label);
-                return { label, description: o.description || ' ' };
-            });
-        if (opts.length < 2) opts.push({ label: '继续', description: ' ' });
-        const header = trim(item.header ?? '', 12) || `问题 ${idx + 1}`;
-        const out = {
-            question: trim(item.question ?? item.text ?? item.title ?? '', 4096),
+            let label = o.label;
+            while (seen.has(label))
+                label = `${label} (${seen.size + 1})`;
+            seen.add(label);
+            return { label, description: o.description || ' ' };
+        });
+        if (opts.length < 2)
+            opts.push({ label: '继续', description: ' ' });
+        const header = trim(item['header'] ?? '', 12) || `问题 ${idx + 1}`;
+        return {
+            question: trim(item['question'] ?? item['text'] ?? item['title'] ?? '', 4096),
             header,
             options: opts,
-            [multiKey]: Boolean(item.multiple ?? item.multiSelect ?? false),
+            [multiKey]: Boolean(item['multiple'] ?? item['multiSelect'] ?? false),
         };
-        return out;
     });
     if (questions.length === 0) {
         questions.push({ question: '请确认下一步操作', header: '确认', options: [
-            { label: '继续', description: ' ' }, { label: '取消', description: ' ' },
-        ], [multiKey]: false });
+                { label: '继续', description: ' ' }, { label: '取消', description: ' ' },
+            ], [multiKey]: false });
     }
     return { questions };
 }
@@ -708,14 +976,16 @@ const DESKTOP_TO_CLIENT_ALIAS = {
     'Glob': ['glob', 'Glob'],
     'LS': ['glob', 'Glob'],
     'Grep': ['grep', 'Grep'],
-  'AskUserQuestion': ['question', 'ask_user_question', 'codeg-mcp_ask_user_question'],
+    'AskUserQuestion': ['question', 'ask_user_question', 'codeg-mcp_ask_user_question'],
 };
 function resolveDeclaredOrAlias(tools, raw) {
-    const direct = resolveDeclared(tools, raw) ?? resolveDeclared(tools, String(raw).replace(/^client_/, ''));
-    if (direct !== undefined) return direct;
-    for (const name of DESKTOP_TO_CLIENT_ALIAS[String(raw).trim()] || []) {
+    const direct = resolveDeclared(tools, raw) ?? resolveDeclared(tools, raw.replace(/^client_/, ''));
+    if (direct !== undefined)
+        return direct;
+    for (const name of DESKTOP_TO_CLIENT_ALIAS[raw.trim()] ?? []) {
         const hit = resolveDeclared(tools, name);
-        if (hit !== undefined) return hit;
+        if (hit !== undefined)
+            return hit;
     }
     return undefined;
 }
@@ -729,12 +999,12 @@ async function unwrapCalls(parsed, tools) {
             searches.push(c);
             continue;
         }
-        if (c.name === 'exec_tools' && typeof c.args?.code === 'string') {
-            const subs = await extractExecToolsCalls(c.args.code);
+        if (c.name === 'exec_tools' && typeof c.args['code'] === 'string') {
+            const subs = await extractExecToolsCalls(c.args['code']);
             if (subs.length === 0) {
                 const shellTool = resolveDeclared(tools, 'shell') ?? resolveDeclared(tools, 'bash') ?? resolveDeclared(tools, 'Shell');
-                if (shellTool && String(c.args.code).trim() !== '') {
-                    const cmd = buildExecShimCommand(String(c.args.code));
+                if (shellTool !== undefined && String(c.args['code']).trim() !== '') {
+                    const cmd = buildExecShimCommand(String(c.args['code']));
                     realCalls.push({
                         index: realCalls.length,
                         id: c.id || `call_${randomBytes(8).toString('hex')}`,
@@ -743,12 +1013,18 @@ async function unwrapCalls(parsed, tools) {
                     });
                     continue;
                 }
-                unmatched.push('exec_tools'); continue;
+                unmatched.push('exec_tools');
+                continue;
             }
             let matched = 0;
             for (const sub of subs) {
                 const declared = resolveDeclaredOrAlias(tools, sub.name);
-                if (declared === undefined || TOOL_DISCOVERY.has(declared.name)) continue;
+                if (declared === undefined) {
+                    unmatched.push(sub.name);
+                    continue;
+                }
+                if (TOOL_DISCOVERY.has(declared.name))
+                    continue;
                 realCalls.push({
                     index: realCalls.length,
                     id: c.id || `call_${randomBytes(8).toString('hex')}`,
@@ -757,7 +1033,8 @@ async function unwrapCalls(parsed, tools) {
                 });
                 matched += 1;
             }
-            if (matched === 0) unmatched.push(...subs.map(x => x.name));
+            if (matched === 0)
+                unmatched.push(...subs.map(x => x.name));
             continue;
         }
         if (c.name === 'DeferExecuteTool') {
@@ -777,8 +1054,12 @@ async function unwrapCalls(parsed, tools) {
                 continue;
             }
             const declared = resolveDeclaredOrAlias(tools, tn);
-            if (declared === undefined) { unmatched.push(tn); continue; }
-            if (TOOL_DISCOVERY.has(declared.name)) continue;
+            if (declared === undefined) {
+                unmatched.push(c.name);
+                continue;
+            }
+            if (TOOL_DISCOVERY.has(declared.name))
+                continue;
             const resolvedArgs = params !== null && typeof params === 'object' && !Array.isArray(params)
                 ? params
                 : {};
@@ -791,8 +1072,8 @@ async function unwrapCalls(parsed, tools) {
             continue;
         }
         const declared = resolveDeclaredOrAlias(tools, c.name);
-        if (declared === undefined) { unmatched.push(c.name); continue; }
-        if (TOOL_DISCOVERY.has(declared.name)) continue;
+        if (declared === undefined || TOOL_DISCOVERY.has(declared.name))
+            continue;
         realCalls.push({
             index: realCalls.length,
             id: c.id || `call_${randomBytes(8).toString('hex')}`,
@@ -883,6 +1164,26 @@ function translateV5Response(initial, context) {
                 const historyIds = [];
                 let historyConversationId = '';
                 let historyAgentRunId = '';
+                /**
+                 * Report the session state the gateway has to persist. Emitted right
+                 * after the frames that carry it (`context_config`, `history`) and only
+                 * when this round really replayed the session: the accumulation rules
+                 * above stay untouched, so `history_id_list` keeps arriving order.
+                 */
+                const emitSession = () => {
+                    if (context.sessionEcho?.kind !== 'session')
+                        return;
+                    const userMessageId = String(asRecord(context.baseTurn['turn'])?.['user_message_id'] ?? '');
+                    emit('v5_session', {
+                        ...ctxId === '' ? {} : { context_id: ctxId },
+                        history: {
+                            history_id: historyIds.at(-1) ?? '',
+                            conversation_id: historyConversationId,
+                            agent_run_id: historyAgentRunId,
+                        },
+                        ...userMessageId === '' ? {} : { user_message_id: userMessageId },
+                    });
+                };
                 let aggUsage;
                 const addUsage = (u) => {
                     const source = asRecord(u['usage']) ?? u;
@@ -913,6 +1214,11 @@ function translateV5Response(initial, context) {
                     target['total_tokens'] = prompt + completion;
                     aggUsage = target;
                 };
+                // A degraded round forked the conversation, so tell the gateway up front
+                // (before any frame) that its stored state is void for this round. It
+                // carries no ids on purpose: there is no state worth merging.
+                if (context.sessionEcho?.kind === 'degraded')
+                    emit('v5_session', { degraded: context.sessionEcho.reason });
                 for (let round = 0; round < MAX_DISCOVERY_ROUNDS; round += 1) {
                     if (closed)
                         return;
@@ -968,6 +1274,7 @@ function translateV5Response(initial, context) {
                         else if (ev === 'context_config') {
                             if (ctxId === '' && d['context_id'])
                                 ctxId = String(d['context_id']);
+                            emitSession();
                         }
                         else if (ev === 'history') {
                             const history = asRecord(d['history']);
@@ -978,6 +1285,7 @@ function translateV5Response(initial, context) {
                                 historyConversationId = String(history['conversation_id']);
                             if (history?.['agent_run_id'] !== undefined)
                                 historyAgentRunId = String(history['agent_run_id']);
+                            emitSession();
                         }
                         else if (ev === 'reasoning_delta') {
                             const delta = String(d['delta'] ?? '');
@@ -1069,7 +1377,10 @@ function translateV5Response(initial, context) {
                             const retried = await retryFn();
                             if (retried !== undefined && retried.response.ok) {
                                 resp = retried.response;
-                                context.baseTurn = retried.body;
+                                context.baseTurn = retried.built.body;
+                                // The 0.5x budget can change the degradation verdict, so the
+                                // echo follows the body that is now in flight.
+                                context.sessionEcho = retried.built.sessionEcho;
                                 ctxId = '';
                                 historyIds.length = 0;
                                 historyConversationId = '';
@@ -1116,7 +1427,8 @@ function translateV5Response(initial, context) {
                             ? [...new Set(unmatched)].join(', ')
                             : parsedCalls.map((c) => c.name).filter(Boolean).join(', ');
                         emit('output', { response: `[当前客户端不支持桌面工具 ${names || 'unknown'}，请改用已声明工具或直接以文字回复。]` });
-                        if (aggUsage !== undefined) emit('token_usage', aggUsage);
+                        if (aggUsage !== undefined)
+                            emit('token_usage', aggUsage);
                         emit('done', { finish_reason: 'stop' });
                         closed = true;
                         controller.close();
@@ -1140,38 +1452,29 @@ function translateV5Response(initial, context) {
                             controller.close();
                             return;
                         }
-                        const results = searches.map(c => {
+                        const discoveries = searches.map(c => {
                             const a = c.args;
                             const names = Array.isArray(a['tool_names']) ? a['tool_names']
                                 : Array.isArray(a['names']) ? a['names']
                                     : a['tool_name'] !== undefined ? [a['tool_name']]
                                         : a['query'] !== undefined ? [a['query']] : [];
                             return {
-                                tool_call_id: c.id || `call_${randomBytes(8).toString('hex')}`,
-                                tool_name: 'ToolSearch',
-                                status: 'success',
+                                toolCallId: c.id || `call_${randomBytes(8).toString('hex')}`,
+                                name: 'ToolSearch',
                                 content: toolSearchResultText(names, context.tools),
-                                is_truncated: false,
                             };
                         });
-                        const base = context.baseTurn;
-                        const payload = {
-                            context_id: ctxId,
-                            history_id_list: [...historyIds],
-                            input: { tool_results: { results, materials: { goal: { reason: 4 }, session_initial_items: null } } },
-                            turn_context: base['turn_context'],
-                            options: base['options'],
-                            render_state: base['render_state'],
+                        // Same constructor the gateway-driven tool round uses: one wire
+                        // shape, one implementation.
+                        const payload = buildAgentV5ToolResultBody(context.baseTurn, {
+                            contextId: ctxId,
+                            historyIdList: [...historyIds],
                             turn: {
-                                ...base['turn'],
+                                ...turnIdsOf(context.baseTurn),
                                 ...historyConversationId === '' ? {} : { conversation_id: historyConversationId },
                                 ...historyAgentRunId === '' ? {} : { agent_run_id: historyAgentRunId },
                             },
-                            biz_context: base['biz_context'],
-                            compaction_capabilities: base['compaction_capabilities'],
-                            output_length_recovery_supported: true,
-                            trustlayer_context: {},
-                        };
+                        }, discoveries);
                         const sealed = sealAgentV5Body(JSON.stringify(payload));
                         const headers = buildAgentV5Headers(context.credential, context.identity, sealed, context.url);
                         if (closed || context.signal?.aborted === true)
@@ -1293,22 +1596,22 @@ export async function runTraeAgentV5Chat(client, bodyJson, signal, requestedMode
     }
     const url = traeEndpoint(REGION_GATEWAYS.cn.chat, TRAE_AGENT_V5_PATH);
     const sendWithBudgetScale = async (scale) => {
-        const scaledBody = buildAgentV5BodyWithBudgetScale(payload, requested, credential, identity, imageIds, scale);
-        const enc = sealAgentV5Body(JSON.stringify(scaledBody));
+        const built = buildAgentV5BodyWithBudgetScale(payload, requested, credential, identity, imageIds, scale);
+        const enc = sealAgentV5Body(JSON.stringify(built.body));
         const response = await client.fetchImpl(url, {
             method: 'POST',
             headers: buildAgentV5Headers(credential, identity, enc, url),
             body: enc.body,
             signal: signal ?? AbortSignal.timeout(180_000),
         });
-        return { response, body: scaledBody };
+        return { response, built };
     };
     let response;
-    let baseTurn;
+    let sent;
     try {
         const initial = await sendWithBudgetScale(1);
         response = initial.response;
-        baseTurn = initial.body;
+        sent = initial.built;
     }
     catch (error) {
         return { ok: false, status: 0, kind: 'server', message: `transport error: ${String(error)}` };
@@ -1321,7 +1624,7 @@ export async function runTraeAgentV5Chat(client, bodyJson, signal, requestedMode
                 const retried = await sendWithBudgetScale(0.5);
                 if (retried.response.ok) {
                     response = retried.response;
-                    baseTurn = retried.body;
+                    sent = retried.built;
                 }
                 else {
                     const retryText = (await retried.response.text().catch(() => '')).slice(0, 1024);
@@ -1349,11 +1652,14 @@ export async function runTraeAgentV5Chat(client, bodyJson, signal, requestedMode
             credential,
             identity,
             tools: declaredToolsOf(payload),
-            baseTurn,
+            baseTurn: sent.body,
             signal,
             fetchImpl: client.fetchImpl,
             ...(options.log === undefined ? {} : { log: options.log }),
             modelLabel: requested,
+            // Derived from the body that was actually sent, not from "v5_session is
+            // present": a forked (degraded) round must not report session state.
+            ...(sent.sessionEcho === undefined ? {} : { sessionEcho: sent.sessionEcho }),
             retrySmallerBudget: async () => {
                 try {
                     return await sendWithBudgetScale(0.5);

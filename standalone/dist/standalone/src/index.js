@@ -12,7 +12,7 @@ export { buildTraeAgentTaskBody, buildTraeCnHeaders, buildTraeHeaders, normalize
 // Regions / gateways / edition helpers.
 export { assertSupportedRegion, isSupportedRegion, REGION_GATEWAYS, regionOfCredential, regionOfEdition, regionOfHost, regionOfUserRegion, TRAE_ENTERPRISE_HOST, TRAE_UNSUPPORTED_REGION_CODE, TRAE_UNSUPPORTED_REGION_MESSAGE, TraeUnsupportedRegionError, } from "../../src/region.js";
 // agent-v5 (tc AES-256-GCM sealing, 3.4.44 / 20261222 client, budget fitting).
-export { buildAgentV5Body, buildAgentV5Headers, estimateV5Tokens, runTraeAgentV5Chat, sealAgentV5Body, TRAE_AGENT_V5_CLIENT, TRAE_AGENT_V5_PATH, unsealAgentV5BodyForTest, V5_INPUT_TOKEN_BUDGET, } from "../../src/agent-v5.js";
+export { buildAgentV5Body, buildAgentV5Headers, buildAgentV5ToolResultBody, estimateV5Tokens, runTraeAgentV5Chat, sealAgentV5Body, TRAE_AGENT_V5_CLIENT, TRAE_AGENT_V5_PATH, unsealAgentV5BodyForTest, V5_INPUT_TOKEN_BUDGET, } from "../../src/agent-v5.js";
 // agent-v3 (AES-256-GCM sealing, task body, image upload, SSE translation).
 export { AgentV3ImageError, buildAgentV3Headers, buildAgentV3TaskBody, crc32Hex, currentTurnImages, encryptAgentV3Body, runTraeAgentV3Chat, translateAgentV3Response, uploadAgentV3Image, } from "../../src/agent-v3.js";
 // Legacy llm_utils_chat fallback + directory client.

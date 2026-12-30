@@ -14,7 +14,8 @@ export { assertSupportedRegion, isSupportedRegion, REGION_GATEWAYS, regionOfCred
 export type { TraeRegion, TraeServiceRegion } from '../../src/region.ts';
 export type { TraeEdition } from '../../src/paths.ts';
 export type { TraeIdentity, TraeDeviceKeyPair } from '../../src/identity.ts';
-export { buildAgentV5Body, buildAgentV5Headers, estimateV5Tokens, runTraeAgentV5Chat, sealAgentV5Body, TRAE_AGENT_V5_CLIENT, TRAE_AGENT_V5_PATH, unsealAgentV5BodyForTest, V5_INPUT_TOKEN_BUDGET, } from '../../src/agent-v5.ts';
+export { buildAgentV5Body, buildAgentV5Headers, buildAgentV5ToolResultBody, estimateV5Tokens, runTraeAgentV5Chat, sealAgentV5Body, TRAE_AGENT_V5_CLIENT, TRAE_AGENT_V5_PATH, unsealAgentV5BodyForTest, V5_INPUT_TOKEN_BUDGET, } from '../../src/agent-v5.ts';
+export type { V5ContinuationIds, V5ToolResultItem, V5TurnIds } from '../../src/agent-v5.ts';
 export { AgentV3ImageError, buildAgentV3Headers, buildAgentV3TaskBody, crc32Hex, currentTurnImages, encryptAgentV3Body, runTraeAgentV3Chat, translateAgentV3Response, uploadAgentV3Image, } from '../../src/agent-v3.ts';
 export type { AgentV3ClientOptions, AgentV3ImageSource, AgentV3ToolInfo, TraeAgentV3Client } from '../../src/agent-v3.ts';
 export { prepareSoloBody, TRAE_AGENT_V3_DIRECTORY_FUNCTIONS, TRAE_DIRECTORY_FUNCTIONS, TRAE_SOLO_CHAT_PATH, TRAE_SOLO_FUNCTION, TRAE_SOLO_MODELS_PATH, TraeEmptySoloDirectory, TraeSoloUpstreamClient, } from '../../src/solo.ts';

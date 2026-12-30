@@ -392,6 +392,25 @@ function flattenForV5(messages: readonly unknown[]): string {
   return system.length > 0 ? `${system.join('\n\n')}\n\n${prompt}` : prompt
 }
 
+/** Canonical model id for the wire (alias table + `trae-cn/` prefix strip). */
+function v5ModelName(model: string): string {
+  const rawModel = model.trim().replace(/^trae-cn\//i, '')
+  return V5_MODEL_ALIAS[rawModel] ?? rawModel
+}
+
+/**
+ * Reasoning effort v5 accepts for this request.
+ *
+ * v5 only takes `extra_high` where the model advertises `xhigh`/`max`, but this
+ * transport is handed a model *id*, not a capability record, so the capability
+ * list is unknown here and `extra_high` degrades to `high` — the behaviour every
+ * production call has had since the model parameter became a string.
+ */
+function v5EffortLevel(payload: Record<string, unknown>): string {
+  const effort = effortLevel(payload['reasoning_effort'])
+  return effort === 'extra_high' ? 'high' : effort
+}
+
 function effortLevel(effort: unknown): string {
   switch (String(effort ?? '').toLowerCase()) {
     case 'high': case 'max': case 'xhigh': case 'extra_high': return 'extra_high'
@@ -413,6 +432,287 @@ function beijingClock(now = new Date()): { date: string, stamp: string } {
   }
 }
 
+/**
+ * `payload.v5_session` — the desktop session a gateway owns, injected into the
+ * OpenAI request body.
+ *
+ * Capture-derived contract (Trae CN 3.4.46, desktop): a user turn starts a
+ * conversation with a fresh `user_message_id`/`agent_run_id`, and every tool
+ * round that follows replays those three ids plus the server `context_id`. The
+ * transport therefore needs the *ids* from the caller and nothing else — the
+ * remaining sections are rebuilt from the static template, so no session state
+ * has to be persisted between HTTP requests.
+ *
+ * Field names are the gateway contract's camelCase form (not the wire snake
+ * case), because this object never leaves the process.
+ */
+interface DesktopSession {
+  kind: 'user' | 'tool'
+  conversationId: string
+  userMessageId: string
+  agentRunId: string
+  contextId: string | null
+  historyIdList: string[]
+  userText: string
+  toolResults: V5ToolResultItem[]
+}
+
+/** One tool execution result replayed to v5 in a `tool_results` round. */
+export interface V5ToolResultItem {
+  toolCallId: string
+  name: string
+  content: string
+}
+
+/** The three turn ids a v5 continuation must echo to stay in one conversation. */
+export interface V5TurnIds {
+  user_message_id: string
+  conversation_id: string
+  agent_run_id: string
+}
+
+/** Everything a `tool_results` round carries besides the results themselves. */
+export interface V5ContinuationIds {
+  contextId: string
+  historyIdList: readonly string[]
+  turn: V5TurnIds
+}
+
+/**
+ * Read `payload.v5_session`, or `undefined` when the request is not a desktop
+ * session turn.
+ *
+ * A body without the field is the DSH direct path and must keep producing the
+ * pre-session body byte for byte; a field that does not match the contract is
+ * treated the same way, because silently half-applying it would send a mix of
+ * two capture shapes that no client ever sends.
+ */
+function desktopSessionOf(payload: Record<string, unknown>): DesktopSession | undefined {
+  const raw = asRecord(payload['v5_session'])
+  if (raw === undefined) return undefined
+  const kind = String(raw['kind'] ?? '')
+  if (String(raw['mode'] ?? '') !== 'desktop' || (kind !== 'user' && kind !== 'tool')) return undefined
+  const conversationId = String(raw['conversationId'] ?? '').trim()
+  if (conversationId === '') return undefined
+  const contextRaw = raw['contextId']
+  const historyIdList: string[] = []
+  if (Array.isArray(raw['historyIdList'])) {
+    for (const id of raw['historyIdList']) if (typeof id === 'string' && id !== '') historyIdList.push(id)
+  }
+  const toolResults: V5ToolResultItem[] = []
+  if (Array.isArray(raw['toolResults'])) {
+    for (const item of raw['toolResults']) {
+      const record = asRecord(item)
+      if (record === undefined) continue
+      const toolCallId = String(record['toolCallId'] ?? '')
+      const name = String(record['name'] ?? '')
+      if (toolCallId === '' || name === '') continue
+      toolResults.push({
+        toolCallId,
+        name,
+        content: typeof record['content'] === 'string' ? record['content'] : JSON.stringify(record['content'] ?? ''),
+      })
+    }
+  }
+  return {
+    kind,
+    conversationId,
+    userMessageId: String(raw['userMessageId'] ?? '').trim(),
+    agentRunId: String(raw['agentRunId'] ?? '').trim(),
+    contextId: typeof contextRaw === 'string' && contextRaw.trim() !== '' ? contextRaw.trim() : null,
+    historyIdList,
+    userText: typeof raw['userText'] === 'string' ? raw['userText'] : '',
+    toolResults,
+  }
+}
+
+function mintedOr(value: string | undefined, mint: () => string): string {
+  return value === undefined || value === '' ? mint() : value
+}
+
+/** `turn` of a body this module built; the fallback ids only guard junk input. */
+function turnIdsOf(baseTurn: Record<string, unknown>): V5TurnIds {
+  const turn = asRecord(baseTurn['turn']) ?? {}
+  return {
+    user_message_id: String(turn['user_message_id'] ?? ''),
+    conversation_id: String(turn['conversation_id'] ?? ''),
+    agent_run_id: String(turn['agent_run_id'] ?? ''),
+  }
+}
+
+/** Deep clone of the captured template, so concurrent turns never share mutation. */
+function v5TemplateBody(): Record<string, any> {
+  return JSON.parse(JSON.stringify(TRAE_AGENT_V5_TEMPLATE)) as Record<string, any>
+}
+
+/**
+ * Model + effort the desktop client stamps on every turn.
+ *
+ * A continuation has to replay the same `options`/`turn_context`/`render_state`
+ * as its user turn, so both paths start from the same template and apply the
+ * same two overrides here.
+ */
+function v5TurnScaffolding(payload: Record<string, unknown>, model: string): Record<string, any> {
+  const body = v5TemplateBody()
+  const cfg = v5ModelName(model)
+  const agent = body['run_context']['agent']
+  agent['model_name'] = cfg
+  agent['config_name'] = cfg
+  body['options']['reasoning_effort_level'] = v5EffortLevel(payload)
+  return body
+}
+
+/**
+ * The single constructor of a v5 `tool_results` continuation body.
+ *
+ * Both continuation paths go through it: the internal ToolSearch loop in
+ * `translateV5Response` and an external gateway-driven tool turn
+ * (`payload.v5_session.kind === 'tool'`). The shape is capture-derived (11
+ * top-level keys, `context_id` instead of `run_context`, ~4.8KB), so a second
+ * copy of this literal would drift the moment one side is touched.
+ *
+ * `baseTurn` supplies the five sections the desktop client replays unchanged.
+ * That is why a continuation can be rebuilt from the static template on the
+ * next HTTP request instead of being persisted.
+ */
+export function buildAgentV5ToolResultBody(
+  baseTurn: Record<string, unknown>,
+  ids: V5ContinuationIds,
+  toolResults: readonly V5ToolResultItem[],
+): Record<string, unknown> {
+  return {
+    context_id: ids.contextId,
+    history_id_list: [...ids.historyIdList],
+    input: {
+      tool_results: {
+        results: toolResults.map(item => ({
+          tool_call_id: item.toolCallId,
+          tool_name: item.name,
+          status: 'success',
+          content: item.content,
+          is_truncated: false,
+        })),
+        materials: { goal: { reason: 4 }, session_initial_items: null },
+      },
+    },
+    turn_context: baseTurn['turn_context'],
+    options: baseTurn['options'],
+    render_state: baseTurn['render_state'],
+    turn: ids.turn,
+    biz_context: baseTurn['biz_context'],
+    compaction_capabilities: baseTurn['compaction_capabilities'],
+    output_length_recovery_supported: true,
+    trustlayer_context: {},
+  }
+}
+
+/** Why a round that carried `v5_session` could not reuse it. */
+type V5SessionDegradeReason = 'images' | 'over_budget' | 'tool_without_context'
+
+/**
+ * What the transport reports back about the session for one request.
+ *
+ * `session`: the body really replayed the session (ids and history were used).
+ * `degraded`: it did not — the request forked a fresh conversation (new ids,
+ * empty history prefix), so the gateway must DISCARD its state instead of
+ * merging a new context with the old history.
+ */
+type V5SessionEcho =
+  | { kind: 'session' }
+  | { kind: 'degraded', reason: V5SessionDegradeReason }
+
+/** How one request was mapped onto the captured desktop shapes. */
+type V5SessionPlan =
+  | { mode: 'none' }
+  | { mode: 'tool', ids: V5ContinuationIds, toolResults: readonly V5ToolResultItem[] }
+  | { mode: 'user', session: DesktopSession, prompt: string }
+  | { mode: 'degraded', reason: V5SessionDegradeReason }
+
+/** System/developer instructions as text, trimmed, in message order. */
+function systemInstructionsOf(messages: readonly unknown[]): string[] {
+  const images = { count: 0 }
+  const system: string[] = []
+  for (const raw of messages) {
+    const message = asRecord(raw)
+    if (message === undefined) continue
+    const role = String(message['role'] ?? 'user').toLowerCase()
+    if (role !== 'system' && role !== 'developer') continue
+    const text = textOfContent(message['content'], images, false).trim()
+    if (text !== '') system.push(text)
+  }
+  return system
+}
+
+/**
+ * The prompt a session user turn sends.
+ *
+ * The FIRST turn of a conversation also carries the client's system
+ * instructions. The gateway is an OpenAI-compatible front door and callers keep
+ * their tool-use rules in `system`; dropping them would silently change how the
+ * model behaves. A continuation does not repeat them — v5 already holds them in
+ * the consumed history prefix and the desktop client only sends the new user
+ * input. `historyIdList` is the only "not the first turn" signal available, so
+ * that is what decides it.
+ */
+function sessionPromptOf(session: DesktopSession, messages: readonly unknown[]): string {
+  if (session.historyIdList.length > 0) return session.userText
+  const system = systemInstructionsOf(messages)
+  return system.length === 0 ? session.userText : `${system.join('\n\n')}\n\n${session.userText}`
+}
+
+/**
+ * Map one request onto the captured shapes, and decide degradation here and
+ * nowhere else.
+ *
+ * Shape and reported state are derived from the same value, so they cannot
+ * disagree: a replayed round keeps the session ids and reports `session`, a
+ * degraded round forks (fresh ids, empty history) and reports the reason.
+ */
+function planV5SessionTurn(
+  session: DesktopSession | undefined,
+  rawMessages: readonly unknown[],
+  imageIds: readonly string[],
+  budget: number,
+): V5SessionPlan {
+  if (session === undefined) return { mode: 'none' }
+  if (session.kind === 'tool') {
+    // A continuation without its context/ids cannot be bound to the
+    // conversation; guessing one is worse than a fork the gateway is told about.
+    if (session.contextId === null || session.userMessageId === '' || session.agentRunId === '') {
+      return { mode: 'degraded', reason: 'tool_without_context' }
+    }
+    return {
+      mode: 'tool',
+      ids: {
+        contextId: session.contextId,
+        historyIdList: session.historyIdList,
+        turn: {
+          user_message_id: session.userMessageId,
+          conversation_id: session.conversationId,
+          agent_run_id: session.agentRunId,
+        },
+      },
+      toolResults: session.toolResults,
+    }
+  }
+  // Session text is never rewritten, so an uploaded image could not be
+  // referenced by an `[Image #n]` marker: degrade to the flattened transcript,
+  // which renders those markers.
+  if (imageIds.length > 0) return { mode: 'degraded', reason: 'images' }
+  const prompt = sessionPromptOf(session, rawMessages)
+  // v5 refuses a prompt over the compaction budget with 4026 instead of
+  // clipping it, so the budget guard degrades to the clipped legacy body.
+  if (estimateV5Tokens(prompt) > budget) return { mode: 'degraded', reason: 'over_budget' }
+  return { mode: 'user', session, prompt }
+}
+
+/** Outcome of one body build: the wire body plus what to report about the session. */
+interface V5BuiltBody {
+  body: Record<string, unknown>
+  /** `undefined` when the request carried no (parseable) `v5_session` at all. */
+  sessionEcho: V5SessionEcho | undefined
+}
+
 /** Build the unsealed v5 request body. */
 function buildAgentV5BodyWithBudgetScale(
   payload: Record<string, unknown>,
@@ -421,7 +721,7 @@ function buildAgentV5BodyWithBudgetScale(
   identity: TraeIdentity,
   imageIds: readonly string[],
   scale = 1,
-): Record<string, unknown> {
+): V5BuiltBody {
   return buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, scale)
 }
 
@@ -432,7 +732,7 @@ export function buildAgentV5Body(
   identity: TraeIdentity,
   imageIds: readonly string[],
 ): Record<string, unknown> {
-  return buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, 1)
+  return buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, 1).body
 }
 
 function buildAgentV5BodyScaled(
@@ -442,10 +742,8 @@ function buildAgentV5BodyScaled(
   identity: TraeIdentity,
   imageIds: readonly string[],
   scale: number,
-): Record<string, unknown> {
+): V5BuiltBody {
   void credential
-  const rawModel = model.trim().replace(/^trae-cn\//i, '')
-  const cfg = V5_MODEL_ALIAS[rawModel] ?? rawModel
   const rawMessages = Array.isArray(payload['messages']) ? payload['messages'] : []
   const tools = declaredToolsOf(payload)
   // Reserve room for tool schemas (JSON is token-dense); stay under 180k tokens.
@@ -454,7 +752,23 @@ function buildAgentV5BodyScaled(
     4_000,
     Math.round(Math.max(Math.ceil(V5_INPUT_TOKEN_BUDGET / 4), V5_INPUT_TOKEN_BUDGET - Math.ceil(toolChars * 0.35) - imageIds.length * 1_024 - 200) * scale),
   )
-  const prompt = fitPromptBudget(rawMessages, flattenForV5(rawMessages), budget)
+  const plan = planV5SessionTurn(desktopSessionOf(payload), rawMessages, imageIds, budget)
+  // Desktop tool round: `context_id` instead of `run_context`, the previous
+  // turn's three ids, no prompt.
+  if (plan.mode === 'tool') {
+    return {
+      body: buildAgentV5ToolResultBody(v5TurnScaffolding(payload, model), plan.ids, plan.toolResults),
+      sessionEcho: { kind: 'session' },
+    }
+  }
+  const sessionUser = plan.mode === 'user' ? plan.session : undefined
+  // ONE source for the prompt: `input.user_message.messages[0].text_content`,
+  // `render_context.variables.input` and `raw_input` are all this value. Writing
+  // the flattened text into the variables while the messages carry the session
+  // text is the exact corruption this single binding prevents.
+  const prompt = plan.mode === 'user'
+    ? plan.prompt
+    : fitPromptBudget(rawMessages, flattenForV5(rawMessages), budget)
   // Budget clipping may remove an image marker from a long current-turn
   // message. Append only the image ids whose markers survived, preserving their
   // original numbers so the model never sees an orphan or mislabelled image.
@@ -462,24 +776,13 @@ function buildAgentV5BodyScaled(
     .map(match => imageIds[Number(match[1]) - 1])
     .filter((id): id is string => id !== undefined)
 
-  // Deep clone the embedded template so concurrent turns never share mutation.
-  const t = JSON.parse(JSON.stringify(TRAE_AGENT_V5_TEMPLATE)) as Record<string, any>
-  const umid = randomBytes(12).toString('hex')
+  const t = v5TurnScaffolding(payload, model)
+  const umid = mintedOr(sessionUser?.userMessageId, () => randomBytes(12).toString('hex'))
   t['turn'] = {
     user_message_id: umid,
-    conversation_id: randomUUID().replaceAll('-', ''),
-    agent_run_id: `arun_${randomBytes(10).toString('hex')}`,
+    conversation_id: sessionUser?.conversationId ?? randomUUID().replaceAll('-', ''),
+    agent_run_id: mintedOr(sessionUser?.agentRunId, () => `arun_${randomBytes(10).toString('hex')}`),
   }
-  const agent = t['run_context']['agent']
-  agent['model_name'] = cfg
-  agent['config_name'] = cfg
-
-  const supportedEfforts = model?.reasoning?.supported ?? []
-  let wireEffort = effortLevel(payload['reasoning_effort'])
-  if (wireEffort === 'extra_high' && !supportedEfforts.includes('xhigh') && !supportedEfforts.includes('max')) {
-    wireEffort = 'high'
-  }
-  t['options']['reasoning_effort_level'] = wireEffort
 
   const um = t['input']['user_message']
   um['messages'] = [
@@ -489,7 +792,9 @@ function buildAgentV5BodyScaled(
   um['skill_list_changed'] = false
   um['materials']['chat_memory_context'] = { user_profile: null, project_memory: null, recent_topics: [] }
   um['materials']['session_initial_items'] = null
-  t['history_id_list'] = []
+  // Strict arrival order, never re-sorted: v5 treats the list as the consumed
+  // server-side history prefix.
+  t['history_id_list'] = sessionUser === undefined ? [] : [...sessionUser.historyIdList]
 
   const rc = t['run_context']['base_render_context']['render_context']
   const variables = JSON.parse(String(rc['variables'])) as Record<string, unknown>
@@ -527,7 +832,12 @@ function buildAgentV5BodyScaled(
     cap['mcp_tool_names'] = {}
     cap['mcp_tools'] = []
   }
-  return t
+  return {
+    body: t,
+    sessionEcho: plan.mode === 'none'
+      ? undefined
+      : plan.mode === 'degraded' ? { kind: 'degraded', reason: plan.reason } : { kind: 'session' },
+  }
 }
 
 function toolSearchResultText(names: unknown, tools: Map<string, V5Tool>): string {
@@ -614,12 +924,15 @@ async function extractExecToolsCalls(code: string): Promise<Array<{ name: string
   const re = /\btools\.([A-Za-z0-9_]+)\s*\(\s*(\{[\s\S]*?\})\s*\)/g
   let m: RegExpExecArray | null
   while ((m = re.exec(code)) !== null) {
+    const subName = m[1]
+    const argsText = m[2]
+    if (subName === undefined || argsText === undefined) return out
     let args: unknown
     try {
-      args = JSON.parse(m[2].replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, '$1"$2":').replace(/,\s*}/g, '}'))
+      args = JSON.parse(argsText.replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, '$1"$2":').replace(/,\s*}/g, '}'))
     } catch { return out }
     if (args === null || typeof args !== 'object' || Array.isArray(args)) return out
-    out.push({ name: m[1], args: args as Record<string, unknown> })
+    out.push({ name: subName, args: args as Record<string, unknown> })
   }
   return out
 }
@@ -751,10 +1064,18 @@ function resolveDeclaredOrAlias(tools: Map<string, V5Tool>, raw: string): V5Tool
   return undefined
 }
 
+/** One parsed v5 round after desktop wrappers (`exec_tools`/`DeferExecuteTool`) are unwrapped. */
+interface UnwrappedCalls {
+  real: Array<{ index: number, id: string, type: 'function', function: { name: string, arguments: string } }>
+  searches: ParsedCall[]
+  invalid: number
+  unmatched: string[]
+}
+
 async function unwrapCalls(
   parsed: readonly ParsedCall[],
   tools: Map<string, V5Tool>,
-): { real: Array<{ index: number, id: string, type: 'function', function: { name: string, arguments: string } }>, searches: ParsedCall[], invalid: number, unmatched: string[] } {
+): Promise<UnwrappedCalls> {
   const realCalls: Array<{ index: number, id: string, type: 'function', function: { name: string, arguments: string } }> = []
   const searches: ParsedCall[] = []
   const unmatched: string[] = []
@@ -783,7 +1104,7 @@ async function unwrapCalls(
       let matched = 0
       for (const sub of subs) {
         const declared = resolveDeclaredOrAlias(tools, sub.name)
-        if (declared === undefined) { unmatched.push(tn); continue }
+        if (declared === undefined) { unmatched.push(sub.name); continue }
       if (TOOL_DISCOVERY.has(declared.name)) continue
         realCalls.push({
           index: realCalls.length,
@@ -864,7 +1185,14 @@ interface V5StreamContext {
   fetchImpl: typeof fetch
   log?: ((message: string, detail?: unknown) => void) | undefined
   modelLabel: string
-  retrySmallerBudget?: (() => Promise<{ response: Response; body: Record<string, unknown> } | undefined>) | undefined
+  retrySmallerBudget?: (() => Promise<{ response: Response, built: V5BuiltBody } | undefined>) | undefined
+  /**
+   * Set when the request carried `payload.v5_session`. Gates the outbound
+   * `v5_session` SSE event, which only the gateway consumes (to persist — or,
+   * on `degraded`, to discard — the conversation/context/history ids); a DSH
+   * direct request must keep seeing exactly the pre-session event sequence.
+   */
+  sessionEcho?: V5SessionEcho | undefined
 }
 
 /**
@@ -904,6 +1232,25 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
         const historyIds: string[] = []
         let historyConversationId = ''
         let historyAgentRunId = ''
+        /**
+         * Report the session state the gateway has to persist. Emitted right
+         * after the frames that carry it (`context_config`, `history`) and only
+         * when this round really replayed the session: the accumulation rules
+         * above stay untouched, so `history_id_list` keeps arriving order.
+         */
+        const emitSession = (): void => {
+          if (context.sessionEcho?.kind !== 'session') return
+          const userMessageId = String(asRecord(context.baseTurn['turn'])?.['user_message_id'] ?? '')
+          emit('v5_session', {
+            ...ctxId === '' ? {} : { context_id: ctxId },
+            history: {
+              history_id: historyIds.at(-1) ?? '',
+              conversation_id: historyConversationId,
+              agent_run_id: historyAgentRunId,
+            },
+            ...userMessageId === '' ? {} : { user_message_id: userMessageId },
+          })
+        }
         let aggUsage: Record<string, unknown> | undefined
         const addUsage = (u: Record<string, unknown>): void => {
           const source = asRecord(u['usage']) ?? u
@@ -929,6 +1276,11 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
           target['total_tokens'] = prompt + completion
           aggUsage = target
         }
+
+        // A degraded round forked the conversation, so tell the gateway up front
+        // (before any frame) that its stored state is void for this round. It
+        // carries no ids on purpose: there is no state worth merging.
+        if (context.sessionEcho?.kind === 'degraded') emit('v5_session', { degraded: context.sessionEcho.reason })
 
         for (let round = 0; round < MAX_DISCOVERY_ROUNDS; round += 1) {
           if (closed) return
@@ -968,12 +1320,14 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
               streamErr = { code: d['code'], message: String(d['message'] ?? d['msg'] ?? 'Trae v5 returned an error') }
             } else if (ev === 'context_config') {
               if (ctxId === '' && d['context_id']) ctxId = String(d['context_id'])
+              emitSession()
             } else if (ev === 'history') {
               const history = asRecord(d['history'])
               const hid = history?.['history_id']
               if (hid !== undefined && !historyIds.includes(String(hid))) historyIds.push(String(hid))
               if (history?.['conversation_id'] !== undefined) historyConversationId = String(history['conversation_id'])
               if (history?.['agent_run_id'] !== undefined) historyAgentRunId = String(history['agent_run_id'])
+              emitSession()
             } else if (ev === 'reasoning_delta') {
               const delta = String(d['delta'] ?? '')
               if (delta !== '') emit('output', { reasoning_content: delta })
@@ -1041,7 +1395,10 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
               const retried = await retryFn()
               if (retried !== undefined && retried.response.ok) {
                 resp = retried.response
-                context.baseTurn = retried.body
+                context.baseTurn = retried.built.body
+                // The 0.5x budget can change the degradation verdict, so the
+                // echo follows the body that is now in flight.
+                context.sessionEcho = retried.built.sessionEcho
                 ctxId = ''
                 historyIds.length = 0
                 historyConversationId = ''
@@ -1113,38 +1470,29 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
               controller.close()
               return
             }
-            const results = searches.map(c => {
+            const discoveries: V5ToolResultItem[] = searches.map(c => {
               const a = c.args
               const names = Array.isArray(a['tool_names']) ? a['tool_names']
                 : Array.isArray(a['names']) ? a['names']
                 : a['tool_name'] !== undefined ? [a['tool_name']]
                 : a['query'] !== undefined ? [a['query']] : []
               return {
-                tool_call_id: c.id || `call_${randomBytes(8).toString('hex')}`,
-                tool_name: 'ToolSearch',
-                status: 'success',
+                toolCallId: c.id || `call_${randomBytes(8).toString('hex')}`,
+                name: 'ToolSearch',
                 content: toolSearchResultText(names, context.tools),
-                is_truncated: false,
               }
             })
-            const base = context.baseTurn
-            const payload = {
-              context_id: ctxId,
-              history_id_list: [...historyIds],
-              input: { tool_results: { results, materials: { goal: { reason: 4 }, session_initial_items: null } } },
-              turn_context: base['turn_context'],
-              options: base['options'],
-              render_state: base['render_state'],
+            // Same constructor the gateway-driven tool round uses: one wire
+            // shape, one implementation.
+            const payload = buildAgentV5ToolResultBody(context.baseTurn, {
+              contextId: ctxId,
+              historyIdList: [...historyIds],
               turn: {
-                ...base['turn'],
+                ...turnIdsOf(context.baseTurn),
                 ...historyConversationId === '' ? {} : { conversation_id: historyConversationId },
                 ...historyAgentRunId === '' ? {} : { agent_run_id: historyAgentRunId },
               },
-              biz_context: base['biz_context'],
-              compaction_capabilities: base['compaction_capabilities'],
-              output_length_recovery_supported: true,
-              trustlayer_context: {},
-            }
+            }, discoveries)
             const sealed = sealAgentV5Body(JSON.stringify(payload))
             const headers = buildAgentV5Headers(context.credential, context.identity, sealed, context.url)
             if (closed || context.signal?.aborted === true) return
@@ -1253,24 +1601,24 @@ export async function runTraeAgentV5Chat(
   }
 
   const url = traeEndpoint(REGION_GATEWAYS.cn.chat, TRAE_AGENT_V5_PATH)
-  const sendWithBudgetScale = async (scale: number): Promise<{ response: Response; body: Record<string, unknown> }> => {
-    const scaledBody = buildAgentV5BodyWithBudgetScale(payload, requested, credential, identity, imageIds, scale)
-    const enc = sealAgentV5Body(JSON.stringify(scaledBody))
+  const sendWithBudgetScale = async (scale: number): Promise<{ response: Response, built: V5BuiltBody }> => {
+    const built = buildAgentV5BodyWithBudgetScale(payload, requested, credential, identity, imageIds, scale)
+    const enc = sealAgentV5Body(JSON.stringify(built.body))
     const response = await client.fetchImpl(url, {
       method: 'POST',
       headers: buildAgentV5Headers(credential, identity, enc, url),
       body: enc.body,
       signal: signal ?? AbortSignal.timeout(180_000),
     })
-    return { response, body: scaledBody }
+    return { response, built }
   }
 
   let response: Response
-  let baseTurn: Record<string, unknown>
+  let sent: V5BuiltBody
   try {
     const initial = await sendWithBudgetScale(1)
     response = initial.response
-    baseTurn = initial.body
+    sent = initial.built
   } catch (error) {
     return { ok: false, status: 0, kind: 'server', message: `transport error: ${String(error)}` }
   }
@@ -1283,7 +1631,7 @@ export async function runTraeAgentV5Chat(
         const retried = await sendWithBudgetScale(0.5)
         if (retried.response.ok) {
           response = retried.response
-          baseTurn = retried.body
+          sent = retried.built
         } else {
           const retryText = (await retried.response.text().catch(() => '')).slice(0, 1024)
           await retried.response.body?.cancel().catch(() => {})
@@ -1308,11 +1656,14 @@ export async function runTraeAgentV5Chat(
       credential,
       identity,
       tools: declaredToolsOf(payload),
-      baseTurn,
+      baseTurn: sent.body,
       signal,
       fetchImpl: client.fetchImpl,
       ...(options.log === undefined ? {} : { log: options.log }),
       modelLabel: requested,
+      // Derived from the body that was actually sent, not from "v5_session is
+      // present": a forked (degraded) round must not report session state.
+      ...(sent.sessionEcho === undefined ? {} : { sessionEcho: sent.sessionEcho }),
       retrySmallerBudget: async () => {
         try { return await sendWithBudgetScale(0.5) } catch { return undefined }
       },

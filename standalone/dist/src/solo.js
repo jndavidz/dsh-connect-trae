@@ -387,8 +387,8 @@ export class TraeSoloUpstreamClient {
                 continue;
             const display = typeof config['display_config'] === 'object' && config['display_config'] !== null ? config['display_config'] : {};
             const details = Array.isArray(config['model_detail_list']) ? config['model_detail_list'] : [];
-            const pickDetail = (re) => {
-                const found = details.find((d) => re.test(String(d?.['model_name'] ?? '')));
+            const pickDetail = (suffix) => {
+                const found = details.find((d) => suffix.test(String(d?.['model_name'] ?? '')));
                 return typeof found === 'object' && found !== null ? found : {};
             };
             const detail = Object.keys(pickDetail(/__max$/i)).length > 0 ? pickDetail(/__max$/i)
