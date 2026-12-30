@@ -387,6 +387,7 @@ function flattenForV5(messages) {
 }
 function effortLevel(effort) {
     switch (String(effort ?? '').toLowerCase()) {
+        case 'high':
         case 'max':
         case 'xhigh':
         case 'extra_high': return 'extra_high';
@@ -444,7 +445,10 @@ function buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, 
     const agent = t['run_context']['agent'];
     agent['model_name'] = cfg;
     agent['config_name'] = cfg;
-    t['options']['reasoning_effort_level'] = effortLevel(payload['reasoning_effort']);
+    const supportedEfforts = model?.reasoning?.supported ?? [];
+    let wireEffort = effortLevel(payload['reasoning_effort']);
+    if (wireEffort === 'extra_high' && !supportedEfforts.includes('xhigh') && !supportedEfforts.includes('max')) wireEffort = 'high';
+    t['options']['reasoning_effort_level'] = wireEffort;
     const um = t['input']['user_message'];
     um['messages'] = [
         { type: 'text', text_content: prompt },

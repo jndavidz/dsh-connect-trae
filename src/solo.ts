@@ -438,7 +438,13 @@ export class TraeSoloUpstreamClient {
       if (id === '') continue
       const display = typeof config['display_config'] === 'object' && config['display_config'] !== null ? config['display_config'] as Record<string, unknown> : {}
       const details = Array.isArray(config['model_detail_list']) ? config['model_detail_list'] : []
-      const detail = typeof details[0] === 'object' && details[0] !== null ? details[0] as Record<string, unknown> : {}
+      const pickDetail = (suffix: RegExp): Record<string, unknown> => {
+        const found = details.find((d) => suffix.test(String((d as Record<string, unknown>)?.['model_name'] ?? '')))
+        return typeof found === 'object' && found !== null ? found as Record<string, unknown> : {}
+      }
+      const detail = Object.keys(pickDetail(/__max$/i)).length > 0 ? pickDetail(/__max$/i)
+        : (Object.keys(pickDetail(/__dev$/i)).length > 0 ? pickDetail(/__dev$/i)
+          : (typeof details[0] === 'object' && details[0] !== null ? details[0] as Record<string, unknown> : {}))
       // The row's OWN display name, kept apart from the fallback below.
       //
       // Upstream publishes a DIFFERENT `display_name` for the same config

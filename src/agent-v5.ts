@@ -393,7 +393,7 @@ function flattenForV5(messages: readonly unknown[]): string {
 
 function effortLevel(effort: unknown): string {
   switch (String(effort ?? '').toLowerCase()) {
-    case 'max': case 'xhigh': case 'extra_high': return 'extra_high'
+    case 'high': case 'max': case 'xhigh': case 'extra_high': return 'extra_high'
     case 'low': case 'light': case 'minimal': case 'none': case 'off': return 'light'
     default: return 'high'
   }
@@ -473,7 +473,12 @@ function buildAgentV5BodyScaled(
   agent['model_name'] = cfg
   agent['config_name'] = cfg
 
-  t['options']['reasoning_effort_level'] = effortLevel(payload['reasoning_effort'])
+  const supportedEfforts = model?.reasoning?.supported ?? []
+  let wireEffort = effortLevel(payload['reasoning_effort'])
+  if (wireEffort === 'extra_high' && !supportedEfforts.includes('xhigh') && !supportedEfforts.includes('max')) {
+    wireEffort = 'high'
+  }
+  t['options']['reasoning_effort_level'] = wireEffort
 
   const um = t['input']['user_message']
   um['messages'] = [
