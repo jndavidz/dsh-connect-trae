@@ -659,6 +659,7 @@ const DESKTOP_TO_CLIENT_ALIAS: Readonly<Record<string, readonly string[]>> = {
   'Glob': ['glob', 'Glob'],
   'LS': ['glob', 'Glob'],
   'Grep': ['grep', 'Grep'],
+  'AskUserQuestion': ['codeg-mcp_ask_user_question', 'ask_user_question', 'question'],
 }
 function resolveDeclaredOrAlias(tools: Map<string, V5Tool>, raw: string): V5Tool | undefined {
   const direct = resolveDeclared(tools, raw) ?? resolveDeclared(tools, raw.replace(/^client_/, ''))
@@ -673,9 +674,10 @@ function resolveDeclaredOrAlias(tools: Map<string, V5Tool>, raw: string): V5Tool
 async function unwrapCalls(
   parsed: readonly ParsedCall[],
   tools: Map<string, V5Tool>,
-): { real: Array<{ index: number, id: string, type: 'function', function: { name: string, arguments: string } }>, searches: ParsedCall[], invalid: number } {
+): { real: Array<{ index: number, id: string, type: 'function', function: { name: string, arguments: string } }>, searches: ParsedCall[], invalid: number, unmatched: string[] } {
   const realCalls: Array<{ index: number, id: string, type: 'function', function: { name: string, arguments: string } }> = []
   const searches: ParsedCall[] = []
+  const unmatched: string[] = []
   let invalid = 0
   for (const c of parsed) {
     if (c.name === 'ToolSearch') {
@@ -688,7 +690,8 @@ async function unwrapCalls(
       let matched = 0
       for (const sub of subs) {
         const declared = resolveDeclaredOrAlias(tools, sub.name)
-        if (declared === undefined || TOOL_DISCOVERY.has(declared.name)) continue
+        if (declared === undefined) { unmatched.push(tn); continue }
+      if (TOOL_DISCOVERY.has(declared.name)) continue
         realCalls.push({
           index: realCalls.length,
           id: c.id || `call_${randomBytes(8).toString('hex')}`,
@@ -697,7 +700,7 @@ async function unwrapCalls(
         })
         matched += 1
       }
-      if (matched === 0) { invalid += 1; process.stderr.write(`[v5] unmatched desktop tools: ${subs.map(x => x.name).join(',')}\n`) }
+      if (matched === 0) unmatched.push(...subs.map(x => x.name))
       continue
     }
     if (c.name === 'DeferExecuteTool') {
@@ -708,7 +711,8 @@ async function unwrapCalls(
       }
       if (params === null || typeof params !== 'object' || Array.isArray(params)) { invalid += 1; continue }
       const declared = resolveDeclaredOrAlias(tools, tn)
-      if (declared === undefined || TOOL_DISCOVERY.has(declared.name)) continue
+      if (declared === undefined) { unmatched.push(c.name); continue }
+    if (TOOL_DISCOVERY.has(declared.name)) continue
       const resolvedArgs = params !== null && typeof params === 'object' && !Array.isArray(params)
         ? params as Record<string, unknown>
         : {}
@@ -729,7 +733,7 @@ async function unwrapCalls(
       function: { name: declared.name, arguments: JSON.stringify(c.args) },
     })
   }
-  return { real: realCalls, searches, invalid }
+  return { real: realCalls, searches, invalid, unmatched }
 }
 
 function classifyV5Failure(status: number, body: string): { status: number, kind: TraeUpstreamErrorKind } | undefined {
@@ -978,7 +982,7 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
             }
             parsedCalls.push({ id: slot.id, name: slot.name, args })
           }
-          const { real, searches, invalid } = await unwrapCalls(parsedCalls, context.tools)
+          const { real, searches, invalid, unmatched } = await unwrapCalls(parsedCalls, context.tools)
 
           if (incompleteCalls > 0 || invalid > 0) {
             emitError('Trae v5 returned an incomplete tool call; it was not executed', 'V5_INCOMPLETE_TOOL_CALL')
@@ -987,6 +991,15 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
             return
           }
           if (finishReason === 'tool_calls' && parsedCalls.length > 0 && real.length === 0 && searches.length === 0) {
+            if (unmatched.length > 0) {
+              const names = [...new Set(unmatched)].join(', ')
+              emit('output', { response: `[当前客户端不支持桌面工具 ${names}，请改用已声明工具或直接以文字回复。]` })
+              if (aggUsage !== undefined) emit('token_usage', aggUsage)
+              emit('done', { finish_reason: 'stop' })
+              closed = true
+              controller.close()
+              return
+            }
             emitError('Trae v5 called a tool this client did not declare', 'V5_UNDECLARED_TOOL')
             closed = true
             controller.close()
