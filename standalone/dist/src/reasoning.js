@@ -15,16 +15,20 @@
  * type must be able to represent it even though no CN model has advertised it.
  */
 export const TRAE_REASONING_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const WIRE_EFFORT_MAP = { light: 'low', low: 'low', minimal: 'minimal', medium: 'medium', high: 'high', extra_high: 'xhigh', xhigh: 'xhigh', max: 'max' };
 export function parseReasoningCapability(value) {
     if (typeof value !== 'object' || value === null || Array.isArray(value))
         return undefined;
     const record = value;
-    const rawOptions = Array.isArray(record['reasoning_effort_options']) ? record['reasoning_effort_options'] : [];
-    const supported = rawOptions.filter((item) => typeof item === 'string' && TRAE_REASONING_EFFORTS.includes(item));
-    const rawDefault = record['default_reasoning_effort'];
-    const defaultEffort = typeof rawDefault === 'string' && supported.includes(rawDefault)
-        ? rawDefault
-        : undefined;
+    const cfg = record['reasoning_effort_config'];
+    const cfgRecord = typeof cfg === 'object' && cfg !== null ? cfg : undefined;
+    const rawOptions = Array.isArray(record['reasoning_effort_options']) ? record['reasoning_effort_options']
+        : (cfgRecord && Array.isArray(cfgRecord['options']) ? cfgRecord['options'] : []);
+    const supported = [...new Set(rawOptions.map((item) => typeof item === 'string' ? WIRE_EFFORT_MAP[item.toLowerCase()] : undefined)
+        .filter((item) => item !== undefined))];
+    const rawDefault = record['default_reasoning_effort'] ?? (cfgRecord && cfgRecord['default_level']);
+    const mappedDefault = typeof rawDefault === 'string' ? WIRE_EFFORT_MAP[rawDefault.toLowerCase()] : undefined;
+    const defaultEffort = mappedDefault !== undefined && supported.includes(mappedDefault) ? mappedDefault : undefined;
     if (supported.length === 0 && defaultEffort === undefined)
         return undefined;
     return { supported, ...defaultEffort === undefined ? {} : { defaultEffort } };
