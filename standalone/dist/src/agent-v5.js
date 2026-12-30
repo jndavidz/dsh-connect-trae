@@ -23,7 +23,7 @@
  * @module dsh-connect-trae/agent-v5
  */
 import vm from 'node:vm';
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { identityHeaders } from "./identity.js";
 import { traeEndpoint } from "./protocol.js";
 import { REGION_GATEWAYS } from "./region.js";
@@ -519,6 +519,38 @@ function v5TurnScaffolding(payload, model) {
     return body;
 }
 /**
+ * The exec review record of every call this round answers.
+ *
+ * The official client stamps `turn_context.exec_review_modes[<tool_call_id>] =
+ * {mode, confirmation_id}` on every tool continuation. It is the only place a
+ * round says "this result belongs to that call, and the call was released to
+ * run", and the server pairs a submitted result with the call it recorded
+ * through it: a continuation without the entry is refused outright as `5300001
+ * tool result conflicts with source or duplicates a result` (measured on the
+ * first production tool round, 2026-12-30 — 502 in 138–163ms, before the model
+ * ran, while swapping the result's content changed nothing).
+ *
+ * `confirmation_id` is minted by the client when the user releases the call, so
+ * there is no server-issued value to echo here; the gateway's caller has
+ * already executed the call by the time it replays the result. It is derived
+ * from the call id instead of drawn at random so that rebuilding the same
+ * continuation twice produces the same body (the whole point of this module is
+ * "same ids in, same wire body out"), and so the value always has the captured
+ * 64-hex shape.
+ */
+function execReviewModesOf(toolResults) {
+    const modes = {};
+    for (const item of toolResults) {
+        if (item.toolCallId === '')
+            continue;
+        modes[item.toolCallId] = {
+            mode: 'per_call',
+            confirmation_id: createHash('sha256').update(item.toolCallId, 'utf8').digest('hex'),
+        };
+    }
+    return modes;
+}
+/**
  * The single constructor of a v5 `tool_results` continuation body.
  *
  * Both continuation paths go through it: the internal ToolSearch loop in
@@ -527,11 +559,14 @@ function v5TurnScaffolding(payload, model) {
  * top-level keys, `context_id` instead of `run_context`, ~4.8KB), so a second
  * copy of this literal would drift the moment one side is touched.
  *
- * `baseTurn` supplies the five sections the desktop client replays unchanged.
- * That is why a continuation can be rebuilt from the static template on the
- * next HTTP request instead of being persisted.
+ * `baseTurn` supplies the four sections the desktop client replays unchanged,
+ * and `turn_context` is replayed with the per-call `exec_review_modes` added on
+ * top (see `execReviewModesOf`). That is why a continuation can be rebuilt from
+ * the static template on the next HTTP request instead of being persisted.
+ * Fixture: `standalone/test/fixtures/agent-v5-tool-round-body.json`.
  */
 export function buildAgentV5ToolResultBody(baseTurn, ids, toolResults) {
+    const turnContext = asRecord(baseTurn['turn_context']) ?? {};
     return {
         context_id: ids.contextId,
         history_id_list: [...ids.historyIdList],
@@ -547,7 +582,7 @@ export function buildAgentV5ToolResultBody(baseTurn, ids, toolResults) {
                 materials: { goal: { reason: 4 }, session_initial_items: null },
             },
         },
-        turn_context: baseTurn['turn_context'],
+        turn_context: { ...turnContext, exec_review_modes: execReviewModesOf(toolResults) },
         options: baseTurn['options'],
         render_state: baseTurn['render_state'],
         turn: ids.turn,
@@ -994,6 +1029,16 @@ async function unwrapCalls(parsed, tools) {
     const searches = [];
     const unmatched = [];
     let invalid = 0;
+    /** Single construction point for a wire call: id, client name, args, upstream name. */
+    const pushReal = (id, name, args, upstreamName) => {
+        realCalls.push({
+            index: realCalls.length,
+            id,
+            type: 'function',
+            function: { name, arguments: args },
+            ...upstreamName !== '' && upstreamName !== name ? { upstream_name: upstreamName } : {},
+        });
+    };
     for (const c of parsed) {
         if (c.name === 'ToolSearch') {
             searches.push(c);
@@ -1005,12 +1050,7 @@ async function unwrapCalls(parsed, tools) {
                 const shellTool = resolveDeclared(tools, 'shell') ?? resolveDeclared(tools, 'bash') ?? resolveDeclared(tools, 'Shell');
                 if (shellTool !== undefined && String(c.args['code']).trim() !== '') {
                     const cmd = buildExecShimCommand(String(c.args['code']));
-                    realCalls.push({
-                        index: realCalls.length,
-                        id: c.id || `call_${randomBytes(8).toString('hex')}`,
-                        type: 'function',
-                        function: { name: shellTool.name, arguments: JSON.stringify(adaptToolArgs(shellTool, { command: cmd })) },
-                    });
+                    pushReal(c.id || `call_${randomBytes(8).toString('hex')}`, shellTool.name, JSON.stringify(adaptToolArgs(shellTool, { command: cmd })), c.name);
                     continue;
                 }
                 unmatched.push('exec_tools');
@@ -1025,12 +1065,7 @@ async function unwrapCalls(parsed, tools) {
                 }
                 if (TOOL_DISCOVERY.has(declared.name))
                     continue;
-                realCalls.push({
-                    index: realCalls.length,
-                    id: c.id || `call_${randomBytes(8).toString('hex')}`,
-                    type: 'function',
-                    function: { name: declared.name, arguments: JSON.stringify(adaptQuestionArgs(adaptToolArgs(declared, sub.args), sub.name, declared.name)) },
-                });
+                pushReal(c.id || `call_${randomBytes(8).toString('hex')}`, declared.name, JSON.stringify(adaptQuestionArgs(adaptToolArgs(declared, sub.args), sub.name, declared.name)), c.name);
                 matched += 1;
             }
             if (matched === 0)
@@ -1063,23 +1098,13 @@ async function unwrapCalls(parsed, tools) {
             const resolvedArgs = params !== null && typeof params === 'object' && !Array.isArray(params)
                 ? params
                 : {};
-            realCalls.push({
-                index: realCalls.length,
-                id: c.id || `call_${randomBytes(8).toString('hex')}`,
-                type: 'function',
-                function: { name: declared.name, arguments: JSON.stringify(resolvedArgs) },
-            });
+            pushReal(c.id || `call_${randomBytes(8).toString('hex')}`, declared.name, JSON.stringify(resolvedArgs), c.name);
             continue;
         }
         const declared = resolveDeclaredOrAlias(tools, c.name);
         if (declared === undefined || TOOL_DISCOVERY.has(declared.name))
             continue;
-        realCalls.push({
-            index: realCalls.length,
-            id: c.id || `call_${randomBytes(8).toString('hex')}`,
-            type: 'function',
-            function: { name: declared.name, arguments: JSON.stringify(adaptQuestionArgs(c.args, c.name, declared.name)) },
-        });
+        pushReal(c.id || `call_${randomBytes(8).toString('hex')}`, declared.name, JSON.stringify(adaptQuestionArgs(c.args, c.name, declared.name)), c.name);
     }
     return { real: realCalls, searches, invalid, unmatched };
 }

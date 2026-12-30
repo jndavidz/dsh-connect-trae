@@ -46,9 +46,11 @@ export interface V5ContinuationIds {
  * top-level keys, `context_id` instead of `run_context`, ~4.8KB), so a second
  * copy of this literal would drift the moment one side is touched.
  *
- * `baseTurn` supplies the five sections the desktop client replays unchanged.
- * That is why a continuation can be rebuilt from the static template on the
- * next HTTP request instead of being persisted.
+ * `baseTurn` supplies the four sections the desktop client replays unchanged,
+ * and `turn_context` is replayed with the per-call `exec_review_modes` added on
+ * top (see `execReviewModesOf`). That is why a continuation can be rebuilt from
+ * the static template on the next HTTP request instead of being persisted.
+ * Fixture: `standalone/test/fixtures/agent-v5-tool-round-body.json`.
  */
 export declare function buildAgentV5ToolResultBody(baseTurn: Record<string, unknown>, ids: V5ContinuationIds, toolResults: readonly V5ToolResultItem[]): Record<string, unknown>;
 export declare function buildAgentV5Body(payload: Record<string, unknown>, model: string, credential: TraeCredential, identity: TraeIdentity, imageIds: readonly string[]): Record<string, unknown>;

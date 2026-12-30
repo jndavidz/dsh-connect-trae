@@ -245,6 +245,127 @@ describe('v5 body for a session tool turn', () => {
   })
 })
 
+/**
+ * Regression for the production failure of 2026-12-30 (`TRAE_DESKTOP_SESSION_MODE=desktop`,
+ * first tool continuation): 502 `code=5300001 tool result conflicts with source or
+ * duplicates a result`, rejected in 138–163ms — before any model work, so the whole
+ * round is refused on bookkeeping alone.
+ *
+ * The three inputs that could break a continuation's bookkeeping are pinned elsewhere:
+ * the ids (`session` record is only ever filled from upstream ids), the history prefix
+ * (arrival order, cumulative) and the result's position/passthrough. What the gateway
+ * cannot invent is the per-call exec review record, so the capture is the only source
+ * of truth for it — hence a fixture instead of a hand-written expectation.
+ */
+describe('v5 tool round replay against the captured desktop continuation', () => {
+  const capture = JSON.parse(readFileSync(new URL('./fixtures/agent-v5-tool-round-body.json', import.meta.url), 'utf8')) as {
+    __normalized: string[]
+    body: Record<string, any>
+  }
+  const expected = capture.body
+  const capturedResult = expected['input']['tool_results']['results'][0] as Record<string, any>
+
+  /** `confirmation_id` is minted per call at approval time, so compare it by shape. */
+  function normalizeConfirmation(text: string): string {
+    return text.replace(/"confirmation_id":"[0-9a-f]{64}"/g, '"confirmation_id":"CONFIRMATION_ID_PLACEHOLDER"')
+  }
+
+  function capturedSession(): Record<string, unknown> {
+    return desktopSession({
+      kind: 'tool',
+      contextId: expected['context_id'],
+      historyIdList: expected['history_id_list'],
+      conversationId: expected['turn']['conversation_id'],
+      agentRunId: expected['turn']['agent_run_id'],
+      userMessageId: expected['turn']['user_message_id'],
+      userText: '',
+      toolResults: [{ toolCallId: capturedResult['tool_call_id'], name: capturedResult['tool_name'], content: capturedResult['content'] }],
+    })
+  }
+
+  it('answers every call with its exec review record', () => {
+    const built = body(capturedSession())
+    const modes = built['turn_context']['exec_review_modes'] as Record<string, Record<string, string>>
+
+    expect(Object.keys(modes)).toEqual(Object.keys(expected['turn_context']['exec_review_modes']))
+    expect(modes[capturedResult['tool_call_id']]['mode']).toBe('per_call')
+    expect(modes[capturedResult['tool_call_id']]['confirmation_id']).toMatch(/^[0-9a-f]{64}$/)
+  })
+
+  it('is field by field (and key order by key order) equal to the captured body', () => {
+    const built = body(capturedSession())
+
+    expect(JSON.parse(normalizeConfirmation(JSON.stringify(built)))).toEqual(expected)
+    expect(normalizeConfirmation(JSON.stringify(built))).toBe(JSON.stringify(expected))
+  })
+
+  it('keys exec_review_modes by exactly the calls it answers', () => {
+    const twoCalls = desktopSession({
+      kind: 'tool',
+      contextId: 'ctx_demo_1',
+      historyIdList: ['hist_1'],
+      userText: '',
+      toolResults: [
+        { toolCallId: 'call_a', name: 'exec_tools', content: 'a' },
+        { toolCallId: 'call_b', name: 'exec_tools', content: 'b' },
+      ],
+    })
+    const built = body(twoCalls)
+    const answered = (built['input']['tool_results']['results'] as Array<Record<string, any>>).map(row => row['tool_call_id'])
+
+    expect(Object.keys(built['turn_context']['exec_review_modes'])).toEqual(answered)
+    expect((built['input']['tool_results']['results'] as Array<Record<string, any>>).map(row => row['tool_name']))
+      .toEqual(['exec_tools', 'exec_tools'])
+  })
+})
+
+/**
+ * The desktop tool a v5 round issued (`exec_tools`, `DeferExecuteTool`) is not the
+ * tool the client sees, and a tool-result continuation has to answer with the
+ * former. The transport therefore carries the upstream name next to the unwrapped
+ * client call; the gateway stores it and replays it in `tool_name`.
+ */
+describe('upstream tool name on the internal event', () => {
+  /** `tool_calls` payloads the transport emitted, in stream order. */
+  function emittedToolCalls(text: string): Array<Record<string, any>> {
+    return text.split('\n\n')
+      .filter(chunk => chunk.startsWith('event: output'))
+      .map(chunk => JSON.parse(chunk.slice(chunk.indexOf('data: ') + 6)) as Record<string, any>)
+      .filter(data => Array.isArray(data['tool_calls']))
+      .flatMap(data => data['tool_calls'] as Array<Record<string, any>>)
+  }
+
+  it('carries the desktop name when exec_tools is unwrapped into a client call', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([sse([
+      ['context_config', { context_id: 'ctx_demo_1' }],
+      ['tool_call_delta', {
+        tool_call_id: 'call_demo_9',
+        tool_name: 'exec_tools',
+        arguments_delta: JSON.stringify({ code: 'tools.bash({command: "echo hi"})' }),
+      }],
+      ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+    ])], calls))
+
+    const [call] = emittedToolCalls(text)
+    expect(call['id']).toBe('call_demo_9')
+    expect(call['function']['name']).toBe('bash')
+    expect(call['upstream_name']).toBe('exec_tools')
+  })
+
+  it('adds no upstream name when the model called the declared tool directly', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([sse([
+      ['tool_call_delta', { tool_call_id: 'call_demo_10', tool_name: 'bash', arguments_delta: '{"command":"echo hi"}' }],
+      ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+    ])], calls))
+
+    const [call] = emittedToolCalls(text)
+    expect(call['function']['name']).toBe('bash')
+    expect(call['upstream_name']).toBeUndefined()
+  })
+})
+
 describe('v5 session contract boundaries', () => {
   const legacyGolden = (): unknown => JSON.parse(readFileSync(new URL('./fixtures/agent-v5-legacy-body.json', import.meta.url), 'utf8'))
 

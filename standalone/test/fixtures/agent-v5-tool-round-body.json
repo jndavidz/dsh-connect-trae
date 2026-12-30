@@ -1,0 +1,73 @@
+{
+  "__normalized": [
+    "来源：桌面版 3.4.46 真实三轮抓包 round-2.json（工具续轮，正是生产 5300001 的同构请求）；本文件只保留结构与键序。",
+    "所有不透明 id（context_id / history_id_list / turn 三 id / tool_call_id）替换为同形状 demo 值，避免把原始会话 id 带进仓库；形状规则：context_id=ctx_<uuid>、history=24hex、conversation/user_message=24hex、agent_run=arun_+20hex、tool_call_id=call_00_+26 位小写字母数字。",
+    "input.tool_results.results[0].content 换成同键 demo 文案：构造层对 content 只透传、不重组，断言锁的是位置与透传而不是这段正文。",
+    "turn_context.exec_review_modes[*].confirmation_id 归一成 CONFIRMATION_ID_PLACEHOLDER：桌面在用户确认时现铸，服务端无从下发，构造层只能按 64 hex 形状现铸，测试按形状比对。",
+    "biz_context.repo_urls 归一成 null：桌面带当前打开的仓库 URL，网关模板恒为 null，且本仓第 1 轮实测同样为 null 仍 200，故不是本仓差异点。",
+    "turn_context.message_origin 已删除：round-3（用户轮）没有这个键，说明它既非工具轮特有也非必需，不作为本断言的一部分。"
+  ],
+  "body": {
+    "context_id": "ctx_3f2a1b0c-9d8e-4f60-8281-0c1d2e3f4a5b",
+    "history_id_list": [
+      "3f2a1b0c9d8e7f6051423312",
+      "3f2a1b0c9d8e7f6051423313"
+    ],
+    "input": {
+      "tool_results": {
+        "results": [
+          {
+            "tool_call_id": "call_00_abcdefghijklmnopqrstuvwxyz",
+            "tool_name": "exec_tools",
+            "status": "success",
+            "content": "{\"output\":\"Script completed with cell ID 82\\nWall time 3.4 seconds\\nOutput:\\n\\n{}\",\"wall_time_ms\":3383,\"code_mode_toolcall_stats\":{\"toolcall_count\":2,\"success_toolcall_count\":2},\"nested_tool_results\":[]}",
+            "is_truncated": false
+          }
+        ],
+        "materials": {
+          "goal": {
+            "reason": 4
+          },
+          "session_initial_items": null
+        }
+      }
+    },
+    "turn_context": {
+      "todo_list": [],
+      "explicit_skill_names": [],
+      "is_user_retry": false,
+      "todo_list_source": "todo",
+      "exec_review_modes": {
+        "call_00_abcdefghijklmnopqrstuvwxyz": {
+          "mode": "per_call",
+          "confirmation_id": "CONFIRMATION_ID_PLACEHOLDER"
+        }
+      }
+    },
+    "options": {
+      "reasoning_effort_level": "high"
+    },
+    "render_state": {
+      "current_mode": "",
+      "plan_mode_activated": false,
+      "notify_user_status": ""
+    },
+    "turn": {
+      "user_message_id": "3f2a1b0c9d8e7f605142330f",
+      "conversation_id": "3f2a1b0c9d8e7f605142330e",
+      "agent_run_id": "arun_0123456789abcdef0123"
+    },
+    "biz_context": {
+      "repo_urls": null,
+      "window_type": "Agent"
+    },
+    "compaction_capabilities": {
+      "recovery": true,
+      "precompute": true,
+      "finish_idle_precompute": true,
+      "sync_wait_async": true
+    },
+    "output_length_recovery_supported": true,
+    "trustlayer_context": {}
+  }
+}
