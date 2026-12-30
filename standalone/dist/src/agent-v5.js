@@ -23,6 +23,7 @@
  * @module dsh-connect-trae/agent-v5
  */
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
+import vm from 'node:vm';
 import { identityHeaders } from "./identity.js";
 import { traeEndpoint } from "./protocol.js";
 import { REGION_GATEWAYS } from "./region.js";
@@ -565,7 +566,22 @@ function mergeToolArgs(pieces) {
     // run a tool with missing parameters, so the call is discarded below.
     return completePieces === effective.length ? out : undefined;
 }
-function extractExecToolsCalls(code) {
+async function extractExecToolsCalls(code) {
+    const recorded = [];
+    const sandbox = {
+        tools: new Proxy({}, { get: (_t, name) => (...args) => {
+            recorded.push({ name: String(name), args: (args[0] && typeof args[0] === 'object') ? args[0] : {} });
+            return Promise.resolve({});
+        }}),
+        text: () => {}, print: () => {},
+        console: { log: () => {}, warn: () => {}, error: () => {} },
+    };
+    try {
+        const script = new vm.Script(`(async () => {\n${code}\n})()`);
+        await script.runInNewContext(sandbox, { timeout: 100 });
+    }
+    catch {}
+    if (recorded.length) return recorded;
     const out = [];
     const re = /\btools\.([A-Za-z0-9_]+)\s*\(\s*(\{[\s\S]*?\})\s*\)/g;
     let m;
@@ -574,8 +590,8 @@ function extractExecToolsCalls(code) {
         try {
             args = JSON.parse(m[2].replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, '$1"$2":').replace(/,\s*}/g, '}'));
         }
-        catch { return []; }
-        if (!args || typeof args !== 'object' || Array.isArray(args)) return [];
+        catch { return out; }
+        if (!args || typeof args !== 'object' || Array.isArray(args)) return out;
         out.push({ name: m[1], args });
     }
     return out;
@@ -625,7 +641,7 @@ function resolveDeclaredOrAlias(tools, raw) {
     }
     return undefined;
 }
-function unwrapCalls(parsed, tools) {
+async function unwrapCalls(parsed, tools) {
     const realCalls = [];
     const searches = [];
     let invalid = 0;
@@ -635,8 +651,8 @@ function unwrapCalls(parsed, tools) {
             continue;
         }
         if (c.name === 'exec_tools' && typeof c.args?.code === 'string') {
-            const subs = extractExecToolsCalls(c.args.code);
-            if (subs.length === 0) { invalid += 1; continue; }
+            const subs = await extractExecToolsCalls(c.args.code);
+            if (subs.length === 0) continue;
             let matched = 0;
             for (const sub of subs) {
                 const declared = resolveDeclaredOrAlias(tools, sub.name);
@@ -649,7 +665,7 @@ function unwrapCalls(parsed, tools) {
                 });
                 matched += 1;
             }
-            if (matched === 0) invalid += 1;
+            if (matched === 0) { invalid += 1; try { process.stderr.write(`[v5] unmatched desktop tools: ${subs.map(x => x.name).join(',')}\n`); } catch {} }
             continue;
         }
         if (c.name === 'DeferExecuteTool') {
@@ -996,7 +1012,7 @@ function translateV5Response(initial, context) {
                         }
                         parsedCalls.push({ id: slot.id, name: slot.name, args });
                     }
-                    const { real, searches, invalid } = unwrapCalls(parsedCalls, context.tools);
+                    const { real, searches, invalid } = await unwrapCalls(parsedCalls, context.tools);
                     if (incompleteCalls > 0 || invalid > 0) {
                         emitError('Trae v5 returned an incomplete tool call; it was not executed', 'V5_INCOMPLETE_TOOL_CALL');
                         closed = true;

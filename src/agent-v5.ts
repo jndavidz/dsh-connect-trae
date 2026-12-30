@@ -22,6 +22,7 @@
  *
  * @module dsh-connect-trae/agent-v5
  */
+import vm from 'node:vm'
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
 import type { TraeCredential } from './credential.ts'
 import type { TraeIdentity } from './identity.ts'
@@ -592,8 +593,23 @@ interface ParsedCall {
 }
 
 /** Desktop 3.4.46 exec_tools wraps a JS sandbox that calls `tools.<Name>({...})`.
- *  Extract the inner tool calls without executing any code. */
-function extractExecToolsCalls(code: string): Array<{ name: string, args: Record<string, unknown> }> {
+ *  Intercept every `tools.*` call inside an isolated vm without executing real IO. */
+async function extractExecToolsCalls(code: string): Promise<Array<{ name: string, args: Record<string, unknown> }>> {
+  const recorded: Array<{ name: string, args: Record<string, unknown> }> = []
+  const sandbox = {
+    tools: new Proxy({}, { get: (_t, name) => (...args: unknown[]) => {
+      recorded.push({ name: String(name), args: (args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])) ? args[0] as Record<string, unknown> : {} })
+      return Promise.resolve({})
+    }}),
+    text: () => {}, print: () => {},
+    console: { log: () => {}, warn: () => {}, error: () => {} },
+  }
+  try {
+    const script = new vm.Script(`(async () => {\n${code}\n})()`)
+    await script.runInNewContext(sandbox, { timeout: 100 })
+  }
+  catch { /* sandbox is best-effort; fall back to syntactic extraction */ }
+  if (recorded.length > 0) return recorded
   const out: Array<{ name: string, args: Record<string, unknown> }> = []
   const re = /\btools\.([A-Za-z0-9_]+)\s*\(\s*(\{[\s\S]*?\})\s*\)/g
   let m: RegExpExecArray | null
@@ -601,13 +617,12 @@ function extractExecToolsCalls(code: string): Array<{ name: string, args: Record
     let args: unknown
     try {
       args = JSON.parse(m[2].replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, '$1"$2":').replace(/,\s*}/g, '}'))
-    } catch { return [] }
-    if (args === null || typeof args !== 'object' || Array.isArray(args)) return []
+    } catch { return out }
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) return out
     out.push({ name: m[1], args: args as Record<string, unknown> })
   }
   return out
 }
-/** Map desktop tool argument names onto the client tool's declared schema. */
 function adaptToolArgs(declared: V5Tool, args: Record<string, unknown>): Record<string, unknown> {
   let schema: Record<string, unknown> = {}
   try { schema = JSON.parse(declared.parameters || '{}') as Record<string, unknown> } catch {}
@@ -655,7 +670,7 @@ function resolveDeclaredOrAlias(tools: Map<string, V5Tool>, raw: string): V5Tool
   return undefined
 }
 
-function unwrapCalls(
+async function unwrapCalls(
   parsed: readonly ParsedCall[],
   tools: Map<string, V5Tool>,
 ): { real: Array<{ index: number, id: string, type: 'function', function: { name: string, arguments: string } }>, searches: ParsedCall[], invalid: number } {
@@ -668,8 +683,8 @@ function unwrapCalls(
       continue
     }
     if (c.name === 'exec_tools' && typeof c.args['code'] === 'string') {
-      const subs = extractExecToolsCalls(c.args['code'] as string)
-      if (subs.length === 0) { invalid += 1; continue }
+      const subs = await extractExecToolsCalls(c.args['code'] as string)
+      if (subs.length === 0) continue
       let matched = 0
       for (const sub of subs) {
         const declared = resolveDeclaredOrAlias(tools, sub.name)
@@ -682,7 +697,7 @@ function unwrapCalls(
         })
         matched += 1
       }
-      if (matched === 0) invalid += 1
+      if (matched === 0) { invalid += 1; process.stderr.write(`[v5] unmatched desktop tools: ${subs.map(x => x.name).join(',')}\n`) }
       continue
     }
     if (c.name === 'DeferExecuteTool') {
@@ -963,7 +978,7 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
             }
             parsedCalls.push({ id: slot.id, name: slot.name, args })
           }
-          const { real, searches, invalid } = unwrapCalls(parsedCalls, context.tools)
+          const { real, searches, invalid } = await unwrapCalls(parsedCalls, context.tools)
 
           if (incompleteCalls > 0 || invalid > 0) {
             emitError('Trae v5 returned an incomplete tool call; it was not executed', 'V5_INCOMPLETE_TOOL_CALL')
