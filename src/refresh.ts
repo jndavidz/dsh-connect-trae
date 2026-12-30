@@ -1,4 +1,4 @@
-import type { TraeCredential, TraeRefreshOutcome } from './auth.ts'
+import type { TraeCredential, TraeRefreshOutcome } from './credential.ts'
 import type { TraeEdition } from './paths.ts'
 import { hostname } from 'node:os'
 import { randomBytes, sign } from 'node:crypto'

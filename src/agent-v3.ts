@@ -27,7 +27,7 @@
 import { execFileSync } from 'node:child_process'
 import { createCipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
 import { cpus } from 'node:os'
-import { traeAccountId, type TraeCredential } from './auth.ts'
+import { traeAccountId, type TraeCredential } from './credential.ts'
 import type { TraeIdentity } from './identity.ts'
 import { buildTraeHeaders, traeEndpoint, TRAE_CN_AGENT_TASK_PATH } from './protocol.ts'
 import { normalizeTraeToolSchema } from './raw-chat.ts'

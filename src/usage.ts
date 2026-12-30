@@ -1,4 +1,4 @@
-import type { TraeCredential } from './auth.ts'
+import type { TraeCredential } from './credential.ts'
 import { TraeHttpError } from './failure.ts'
 import { assertSupportedRegion, REGION_GATEWAYS, regionOfCredential, type TraeRegion } from './region.ts'
 

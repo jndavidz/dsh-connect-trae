@@ -1,4 +1,4 @@
-import type { TraeCredential } from './auth.ts'
+import type { TraeCredential } from './credential.ts'
 import type { TraeIdentity } from './identity.ts'
 import { TRAE_MODEL_DETAIL_FUNCTIONS, TRAE_MODEL_DETAIL_PATH, buildTraeModelDetailRequest } from './model-detail.ts'
 import { buildTraeCnHeaders, traeEndpoint } from './protocol.ts'

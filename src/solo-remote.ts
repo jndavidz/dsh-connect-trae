@@ -1,4 +1,4 @@
-import { isEnterpriseAccount, type TraeCredential } from './auth.ts'
+import { isEnterpriseAccount, type TraeCredential } from './credential.ts'
 import { parseTraeRemoteModel, type TraeDiscoveredModel } from './model-metadata.ts'
 import { TraeHttpError } from './failure.ts'
 import { assertSupportedRegion, REGION_GATEWAYS, regionOfCredential, type TraeRegion } from './region.ts'

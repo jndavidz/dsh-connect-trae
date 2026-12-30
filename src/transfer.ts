@@ -20,7 +20,7 @@
  * @module dsh-connect-trae/transfer
  */
 
-import { normalizeTraeUidFusionInfo, traeAccountId, type TraeCredential, type TraeUidFusionInfo } from './auth.ts'
+import { normalizeTraeUidFusionInfo, traeAccountId, type TraeCredential, type TraeUidFusionInfo } from './credential.ts'
 import { regionOfHost, regionOfUserRegion, type TraeRegion, type TraeServiceRegion } from './region.ts'
 import type { TraeEdition } from './paths.ts'
 

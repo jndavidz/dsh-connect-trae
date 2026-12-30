@@ -23,7 +23,7 @@
  * @module dsh-connect-trae/agent-v5
  */
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
-import type { TraeCredential } from './auth.ts'
+import type { TraeCredential } from './credential.ts'
 import type { TraeIdentity } from './identity.ts'
 import { identityHeaders } from './identity.ts'
 import { traeEndpoint } from './protocol.ts'

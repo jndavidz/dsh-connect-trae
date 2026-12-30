@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { TraeCredential } from './auth.ts'
+import type { TraeCredential } from './credential.ts'
 import type { TraeIdentity } from './identity.ts'
 import type { TraeEdition } from './paths.ts'
 import type { TraeChatRoute } from './solo.ts'

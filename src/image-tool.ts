@@ -20,7 +20,7 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
-import type { TraeCredential } from './auth.ts'
+import type { TraeCredential } from './credential.ts'
 import type { TraeIdentity } from './identity.ts'
 import { buildTraeHeaders, traeEndpoint } from './protocol.ts'
 import {

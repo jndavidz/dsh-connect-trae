@@ -27,7 +27,7 @@
  * @module dsh-connect-trae/account-pool-run
  */
 
-import type { TraeCredential } from './auth.ts'
+import type { TraeCredential } from './credential.ts'
 import type { TraeCheckinClaim, TraeCheckinStatus } from './usage.ts'
 import type { TraeChatResult } from './upstream.ts'
 import type { TraePoolProbe } from './account-pool.ts'

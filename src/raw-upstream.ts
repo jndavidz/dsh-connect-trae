@@ -1,4 +1,4 @@
-import type { TraeCredential } from './auth.ts'
+import type { TraeCredential } from './credential.ts'
 import type { TraeIdentity } from './identity.ts'
 import { buildTraeCnHeaders, traeEndpoint } from './protocol.ts'
 import { assertSupportedRegion, REGION_GATEWAYS, regionOfCredential } from './region.ts'

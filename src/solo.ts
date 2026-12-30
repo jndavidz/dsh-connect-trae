@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { TraeCredential } from './auth.ts'
+import type { TraeCredential } from './credential.ts'
 import type { TraeIdentity } from './identity.ts'
 import { TRAE_CHANNEL_PRIORITY, TRAE_SOLO_FUNCTION } from './model-order.ts'
 import { buildTraeCnHeaders, traeEndpoint } from './protocol.ts'
@@ -327,6 +327,12 @@ export interface TraeSoloClientOptions {
    * `llm_utils_chat` path remains for non-CN/enterprise routes.
    */
   agentV3?: boolean
+  /**
+   * Standalone/adaptation hook: override the `get_detail_param` functions the
+   * directory asks (defaults to the upstream per-route list). The NAS desktop
+   * gateway profiles the desktop selector's `solo_agent_remote` roster.
+   */
+  directoryFunctions?: readonly string[]
 }
 
 /** Which chat pool a client is pinned to. */
@@ -379,9 +385,10 @@ export class TraeSoloUpstreamClient {
     const headers = { ...buildTraeCnHeaders(credential, identity, { route: this.options.route }), Accept: 'application/json' }
     const byId = new Map<string, TraeSoloModel>()
     const failures: string[] = []
-    const directoryFunctions = this.options.agentV3 === true
-      ? TRAE_AGENT_V3_DIRECTORY_FUNCTIONS
-      : TRAE_DIRECTORY_FUNCTIONS[region]
+    const directoryFunctions = this.options.directoryFunctions
+      ?? (this.options.agentV3 === true
+        ? TRAE_AGENT_V3_DIRECTORY_FUNCTIONS
+        : TRAE_DIRECTORY_FUNCTIONS[region])
     for (const directoryFunction of directoryFunctions) {
       let list: unknown[]
       try {
