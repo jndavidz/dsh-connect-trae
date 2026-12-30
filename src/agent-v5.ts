@@ -668,7 +668,9 @@ function adaptQuestionArgs(args: Record<string, unknown>, sourceName: string, ta
   const raw = Array.isArray(args['questions']) ? args['questions'] as unknown[] : (Array.isArray(args['question']) ? args['question'] as unknown[] : [])
   const multiKey = targetName === 'question' ? 'multiple' : 'multiSelect'
   const trim = (v: unknown, max: number) => String(v ?? '').trim().slice(0, max)
-  const questions = raw.slice(0, 4).map((q, idx) => {
+  // CODEG's interactive card renders only the first question reliably; its own
+  // ask_user_question prompt also says "Ask at most one question".
+  const questions = raw.slice(0, 1).map((q, idx) => {
     const item = q && typeof q === 'object' && !Array.isArray(q) ? q as Record<string, unknown> : { question: String(q ?? '') }
     const seen = new Set<string>()
     const opts = (Array.isArray(item['options']) ? item['options'] : []).slice(0, 4)
