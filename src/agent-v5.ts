@@ -721,7 +721,7 @@ const DESKTOP_TO_CLIENT_ALIAS: Readonly<Record<string, readonly string[]>> = {
   'Glob': ['glob', 'Glob'],
   'LS': ['glob', 'Glob'],
   'Grep': ['grep', 'Grep'],
-  'AskUserQuestion': ['codeg-mcp_ask_user_question', 'ask_user_question', 'question'],
+  'AskUserQuestion': ['question', 'ask_user_question', 'codeg-mcp_ask_user_question'],
 }
 function resolveDeclaredOrAlias(tools: Map<string, V5Tool>, raw: string): V5Tool | undefined {
   const direct = resolveDeclared(tools, raw) ?? resolveDeclared(tools, raw.replace(/^client_/, ''))

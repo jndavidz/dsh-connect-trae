@@ -692,7 +692,7 @@ const DESKTOP_TO_CLIENT_ALIAS = {
     'Glob': ['glob', 'Glob'],
     'LS': ['glob', 'Glob'],
     'Grep': ['grep', 'Grep'],
-  'AskUserQuestion': ['codeg-mcp_ask_user_question', 'ask_user_question', 'question'],
+  'AskUserQuestion': ['question', 'ask_user_question', 'codeg-mcp_ask_user_question'],
 };
 function resolveDeclaredOrAlias(tools, raw) {
     const direct = resolveDeclared(tools, raw) ?? resolveDeclared(tools, String(raw).replace(/^client_/, ''));
