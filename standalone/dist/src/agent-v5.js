@@ -615,6 +615,30 @@ function adaptToolArgs(declared, args) {
     }
     return Object.keys(out).length ? out : args;
 }
+/** Normalize desktop AskUserQuestion payload into OpenCode's `question` tool schema
+ *  so CODEG renders the interactive elicitation card instead of a raw error. */
+function adaptQuestionArgs(args, sourceName) {
+    if (String(sourceName) !== 'AskUserQuestion') return args;
+    const raw = Array.isArray(args?.questions) ? args.questions : (Array.isArray(args?.question) ? args.question : []);
+    const questions = raw.map((q) => {
+        const item = q && typeof q === 'object' ? q : { question: String(q ?? '') };
+        const opts = Array.isArray(item.options) ? item.options.map((o) => {
+            if (typeof o === 'string') return { label: o };
+            if (o && typeof o === 'object') return {
+                label: String(o.label ?? o.text ?? o.name ?? ''),
+                ...(o.description !== undefined ? { description: String(o.description) } : {}),
+            };
+            return { label: String(o ?? '') };
+        }) : [];
+        return {
+            question: String(item.question ?? item.text ?? item.title ?? ''),
+            ...(item.header !== undefined ? { header: String(item.header) } : {}),
+            options: opts,
+            multiple: Boolean(item.multiple ?? item.multiSelect ?? false),
+        };
+    });
+    return { questions };
+}
 const DESKTOP_TO_CLIENT_ALIAS = {
     'exec_tools': ['bash', 'Shell', 'exec', 'exec_command', 'Bash'],
     'exec_command': ['bash', 'Shell', 'exec', 'Bash'],
@@ -663,7 +687,7 @@ async function unwrapCalls(parsed, tools) {
                     index: realCalls.length,
                     id: c.id || `call_${randomBytes(8).toString('hex')}`,
                     type: 'function',
-                    function: { name: declared.name, arguments: JSON.stringify(adaptToolArgs(declared, sub.args)) },
+                    function: { name: declared.name, arguments: JSON.stringify(adaptQuestionArgs(adaptToolArgs(declared, sub.args), sub.name)) },
                 });
                 matched += 1;
             }
@@ -707,7 +731,7 @@ async function unwrapCalls(parsed, tools) {
             index: realCalls.length,
             id: c.id || `call_${randomBytes(8).toString('hex')}`,
             type: 'function',
-            function: { name: declared.name, arguments: JSON.stringify(c.args) },
+            function: { name: declared.name, arguments: JSON.stringify(adaptQuestionArgs(c.args, c.name)) },
         });
     }
     return { real: realCalls, searches, invalid, unmatched };

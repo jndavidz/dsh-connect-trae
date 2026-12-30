@@ -643,6 +643,30 @@ function adaptToolArgs(declared: V5Tool, args: Record<string, unknown>): Record<
   }
   return Object.keys(out).length ? out : args
 }
+/** Normalize desktop AskUserQuestion payload into OpenCode's `question` tool schema
+ *  so CODEG renders the interactive elicitation card instead of a raw error. */
+function adaptQuestionArgs(args: Record<string, unknown>, sourceName: string): Record<string, unknown> {
+  if (String(sourceName) !== 'AskUserQuestion') return args
+  const raw = Array.isArray(args['questions']) ? args['questions'] as unknown[] : (Array.isArray(args['question']) ? args['question'] as unknown[] : [])
+  const questions = raw.map((q) => {
+    const item = q && typeof q === 'object' && !Array.isArray(q) ? q as Record<string, unknown> : { question: String(q ?? '') }
+    const opts = Array.isArray(item['options']) ? item['options'].map((o) => {
+      if (typeof o === 'string') return { label: o }
+      if (o && typeof o === 'object' && !Array.isArray(o)) {
+        const r = o as Record<string, unknown>
+        return { label: String(r['label'] ?? r['text'] ?? r['name'] ?? ''), ...(r['description'] !== undefined ? { description: String(r['description']) } : {}) }
+      }
+      return { label: String(o ?? '') }
+    }) : []
+    return {
+      question: String(item['question'] ?? item['text'] ?? item['title'] ?? ''),
+      ...(item['header'] !== undefined ? { header: String(item['header']) } : {}),
+      options: opts,
+      multiple: Boolean(item['multiple'] ?? item['multiSelect'] ?? false),
+    }
+  })
+  return { questions }
+}
 const DESKTOP_TO_CLIENT_ALIAS: Readonly<Record<string, readonly string[]>> = {
   'exec_tools': ['bash', 'Shell', 'exec', 'exec_command', 'Bash'],
   'exec_command': ['bash', 'Shell', 'exec', 'Bash'],
@@ -696,7 +720,7 @@ async function unwrapCalls(
           index: realCalls.length,
           id: c.id || `call_${randomBytes(8).toString('hex')}`,
           type: 'function',
-          function: { name: declared.name, arguments: JSON.stringify(adaptToolArgs(declared, sub.args)) },
+          function: { name: declared.name, arguments: JSON.stringify(adaptQuestionArgs(adaptToolArgs(declared, sub.args), sub.name)) },
         })
         matched += 1
       }
@@ -730,7 +754,7 @@ async function unwrapCalls(
       index: realCalls.length,
       id: c.id || `call_${randomBytes(8).toString('hex')}`,
       type: 'function',
-      function: { name: declared.name, arguments: JSON.stringify(c.args) },
+      function: { name: declared.name, arguments: JSON.stringify(adaptQuestionArgs(c.args, c.name)) },
     })
   }
   return { real: realCalls, searches, invalid, unmatched }
