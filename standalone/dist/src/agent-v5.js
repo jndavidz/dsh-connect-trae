@@ -646,7 +646,8 @@ function buildExecShimCommand(code) {
         " return ''; }});",
     ].join('');
     const body = shim + '\n(async () => {\n' + code + '\n})().catch(e => { console.error(e); process.exit(1); });\n';
-    return `node -e ${JSON.stringify(body)}`;
+    const b64 = Buffer.from(body, 'utf8').toString('base64');
+    return `node -e "eval(Buffer.from('${b64}','base64').toString('utf8'))"`;
 }
 function adaptQuestionArgs(args, sourceName, targetName) {
     if (String(sourceName) !== 'AskUserQuestion') return args;
