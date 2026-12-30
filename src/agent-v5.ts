@@ -629,19 +629,37 @@ function adaptToolArgs(declared: V5Tool, args: Record<string, unknown>): Record<
   const props = schema['properties'] && typeof schema['properties'] === 'object'
     ? Object.keys(schema['properties'] as Record<string, unknown>) : []
   if (props.length === 0) return args
+  const src = args && typeof args === 'object' ? args : {}
+  const norm = (k: string) => k.replace(/_([a-z0-9])/g, (_m, c) => c.toUpperCase())
+  const byNorm = new Map<string, unknown>()
+  for (const [k, v] of Object.entries(src)) {
+    byNorm.set(k, v)
+    byNorm.set(norm(k), v)
+  }
   const aliases: Record<string, string[]> = {
     command: ['command', 'cmd', 'script'], cmd: ['command', 'cmd'],
-    path: ['path', 'file_path', 'filePath', 'target'], file_path: ['file_path', 'path', 'filePath'],
+    path: ['path', 'file_path', 'filePath', 'target'],
+    file_path: ['file_path', 'path', 'filePath'],
+    filePath: ['filePath', 'file_path', 'path'],
     pattern: ['pattern', 'query', 'regex'], content: ['content', 'text', 'data'],
-    old_string: ['old_string', 'oldText'], new_string: ['new_string', 'newText'],
+    old_string: ['old_string', 'oldText', 'oldString'],
+    new_string: ['new_string', 'newText', 'newString'],
+    oldString: ['oldString', 'old_string', 'oldText'],
+    newString: ['newString', 'new_string', 'newText'],
+    replaceAll: ['replaceAll', 'replace_all'],
   }
   const out: Record<string, unknown> = {}
   for (const key of props) {
+    if (src[key] !== undefined) { out[key] = src[key]; continue }
+    const nk = norm(key)
+    if (byNorm.has(nk)) { out[key] = byNorm.get(nk); continue }
     for (const c of aliases[key] ?? [key]) {
-      if (args[c] !== undefined) { out[key] = args[c]; break }
+      const cn = norm(c)
+      if (byNorm.has(c)) { out[key] = byNorm.get(c); break }
+      if (byNorm.has(cn)) { out[key] = byNorm.get(cn); break }
     }
   }
-  return Object.keys(out).length ? out : args
+  return Object.keys(out).length ? out : src
 }
 /** Normalize desktop AskUserQuestion payload into OpenCode's `question` tool schema
  *  so CODEG renders the interactive elicitation card instead of a raw error. */
