@@ -484,6 +484,7 @@ function desktopSessionOf(payload) {
         historyIdList,
         userText: typeof raw['userText'] === 'string' ? raw['userText'] : '',
         toolResults,
+        reseed: raw['reseed'] === true,
     };
 }
 function mintedOr(value, mint) {
@@ -637,6 +638,17 @@ function sessionPromptOf(session, messages) {
 function planV5SessionTurn(session, rawMessages, imageIds, budget) {
     if (session === undefined)
         return { mode: 'none' };
+    if (session.reseed === true) {
+        // Reseed: replay the current flattened transcript as a first-turn prompt,
+        // but keep the session's conversation/turn ids. The transcript itself is
+        // the prompt, so neither the image marker, budget nor tool-context guards
+        // below apply to this round.
+        return {
+            mode: 'reseed',
+            session: { ...session, kind: 'user', contextId: null, historyIdList: [], userText: '' },
+            prompt: fitPromptBudget(rawMessages, flattenForV5(rawMessages), budget),
+        };
+    }
     if (session.kind === 'tool') {
         // A continuation without its context/ids cannot be bound to the
         // conversation; guessing one is worse than a fork the gateway is told about.
@@ -692,12 +704,12 @@ function buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, 
             sessionEcho: { kind: 'session' },
         };
     }
-    const sessionUser = plan.mode === 'user' ? plan.session : undefined;
+    const sessionUser = plan.mode === 'user' || plan.mode === 'reseed' ? plan.session : undefined;
     // ONE source for the prompt: `input.user_message.messages[0].text_content`,
     // `render_context.variables.input` and `raw_input` are all this value. Writing
     // the flattened text into the variables while the messages carry the session
     // text is the exact corruption this single binding prevents.
-    const prompt = plan.mode === 'user'
+    const prompt = plan.mode === 'user' || plan.mode === 'reseed'
         ? plan.prompt
         : fitPromptBudget(rawMessages, flattenForV5(rawMessages), budget);
     // Budget clipping may remove an image marker from a long current-turn
@@ -1098,13 +1110,13 @@ async function unwrapCalls(parsed, tools) {
             const resolvedArgs = params !== null && typeof params === 'object' && !Array.isArray(params)
                 ? params
                 : {};
-            pushReal(c.id || `call_${randomBytes(8).toString('hex')}`, declared.name, JSON.stringify(resolvedArgs), c.name);
+            pushReal(c.id || `call_${randomBytes(8).toString('hex')}`, declared.name, JSON.stringify(adaptToolArgs(declared, resolvedArgs)), c.name);
             continue;
         }
         const declared = resolveDeclaredOrAlias(tools, c.name);
         if (declared === undefined || TOOL_DISCOVERY.has(declared.name))
             continue;
-        pushReal(c.id || `call_${randomBytes(8).toString('hex')}`, declared.name, JSON.stringify(adaptQuestionArgs(c.args, c.name, declared.name)), c.name);
+        pushReal(c.id || `call_${randomBytes(8).toString('hex')}`, declared.name, JSON.stringify(adaptQuestionArgs(adaptToolArgs(declared, c.args), c.name, declared.name)), c.name);
     }
     return { real: realCalls, searches, invalid, unmatched };
 }

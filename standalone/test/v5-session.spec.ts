@@ -189,6 +189,46 @@ describe('v5 body for a session user turn', () => {
   })
 })
 
+describe('v5 body for a reseed session', () => {
+  it('sends the flattened transcript as the prompt, keeps the passed turn ids and empty history', () => {
+    const built = body(desktopSession({ reseed: true }))
+    const legacy = body()
+
+    expect(Object.keys(built)).toEqual(DESKTOP_KEYS)
+    expect(built['history_id_list']).toEqual([])
+    expect(built['turn']).toEqual({
+      user_message_id: 'umsg_demo_1',
+      conversation_id: 'conv_demo_1',
+      agent_run_id: 'arun_demo_1',
+    })
+    expect(built['input']['user_message']['messages'][0]['text_content'])
+      .toBe(legacy['input']['user_message']['messages'][0]['text_content'])
+    const variables = JSON.parse(String(built['run_context']['base_render_context']['render_context']['variables'])) as Record<string, unknown>
+    expect(variables['input']).toBe(built['input']['user_message']['messages'][0]['text_content'])
+    expect(variables['raw_input']).toBe(variables['input'])
+  })
+
+  it('drops the stored session userText and history: the transcript itself is the prompt', () => {
+    const built = body(desktopSession({ reseed: true, userText: 'OLD_SESSION_TEXT', historyIdList: ['hist_x'] }))
+    const text = built['input']['user_message']['messages'][0]['text_content'] as string
+    expect(built['history_id_list']).toEqual([])
+    expect(text).not.toContain('OLD_SESSION_TEXT')
+    expect(text).toContain('demo first question')
+  })
+
+  it('reports a session receipt (not degraded) over the reseed round', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([sse([
+      ['context_config', { context_id: 'ctx_demo_1' }],
+      ...ANSWER_FRAMES,
+    ])], calls), desktopSession({ reseed: true }))
+
+    expect(sessionEvents(text)).toEqual([
+      { context_id: 'ctx_demo_1', history: { history_id: '', conversation_id: '', agent_run_id: '' }, user_message_id: 'umsg_demo_1' },
+    ])
+  })
+})
+
 describe('v5 body for a session tool turn', () => {
   const toolSession = (overrides: Record<string, unknown> = {}): Record<string, unknown> => desktopSession({
     kind: 'tool',
@@ -363,6 +403,66 @@ describe('upstream tool name on the internal event', () => {
     const [call] = emittedToolCalls(text)
     expect(call['function']['name']).toBe('bash')
     expect(call['upstream_name']).toBeUndefined()
+  })
+})
+
+describe('tool call argument normalisation to the declared schema', () => {
+  function emittedToolCalls(text: string): Array<Record<string, any>> {
+    return text.split('\n\n')
+      .filter(chunk => chunk.startsWith('event: output'))
+      .map(chunk => JSON.parse(chunk.slice(chunk.indexOf('data: ') + 6)) as Record<string, any>)
+      .filter(data => Array.isArray(data['tool_calls']))
+      .flatMap(data => data['tool_calls'] as Array<Record<string, any>>)
+  }
+
+  const readTool = {
+    type: 'function',
+    function: {
+      name: 'read',
+      description: 'read a file',
+      parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+    },
+  }
+
+  function payloadWithRead(): Record<string, unknown> {
+    return {
+      model: 'deepseek-v4.1-flash',
+      messages: [
+        { role: 'system', content: SYSTEM_TEXT },
+        { role: 'user', content: 'read a file' },
+      ],
+      tools: [readTool],
+    }
+  }
+
+  async function runWith(frames: Array<[string, unknown]>): Promise<Array<Record<string, any>>> {
+    const calls: CapturedCall[] = []
+    const client = clientReturning([sse(frames)], calls)
+    const result = await runTraeAgentV5Chat(client, JSON.stringify(payloadWithRead()))
+    expect(result.ok).toBe(true)
+    const text = await result.response.text()
+    return emittedToolCalls(text)
+  }
+
+  it('maps file_path to the schema property path on a direct call', async () => {
+    const [call] = await runWith([
+      ['tool_call_delta', { tool_call_id: 'call_read_1', tool_name: 'read', arguments_delta: '{"file_path":"/etc/demo"}' }],
+      ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+    ])
+
+    expect(call['function']['name']).toBe('read')
+    expect(call['function']['arguments']).toBe('{"path":"/etc/demo"}')
+  })
+
+  it('maps file_path to the schema property path inside DeferExecuteTool params', async () => {
+    const [call] = await runWith([
+      ['tool_call_delta', { tool_call_id: 'call_def_1', tool_name: 'DeferExecuteTool', arguments_delta: '{"toolName":"read","params":{"file_path":"/etc/demo"}}' }],
+      ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+    ])
+
+    expect(call['function']['name']).toBe('read')
+    expect(call['function']['arguments']).toBe('{"path":"/etc/demo"}')
+    expect(call['upstream_name']).toBe('DeferExecuteTool')
   })
 })
 

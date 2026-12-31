@@ -455,6 +455,8 @@ interface DesktopSession {
   historyIdList: string[]
   userText: string
   toolResults: V5ToolResultItem[]
+  /** Replay the current flattened transcript as a fresh first turn, keeping the session ids. */
+  reseed?: boolean
 }
 
 /** One tool execution result replayed to v5 in a `tool_results` round. */
@@ -523,6 +525,7 @@ function desktopSessionOf(payload: Record<string, unknown>): DesktopSession | un
     historyIdList,
     userText: typeof raw['userText'] === 'string' ? raw['userText'] : '',
     toolResults,
+    reseed: raw['reseed'] === true,
   }
 }
 
@@ -661,6 +664,7 @@ type V5SessionPlan =
   | { mode: 'none' }
   | { mode: 'tool', ids: V5ContinuationIds, toolResults: readonly V5ToolResultItem[] }
   | { mode: 'user', session: DesktopSession, prompt: string }
+  | { mode: 'reseed', session: DesktopSession, prompt: string }
   | { mode: 'degraded', reason: V5SessionDegradeReason }
 
 /** System/developer instructions as text, trimmed, in message order. */
@@ -710,6 +714,17 @@ function planV5SessionTurn(
   budget: number,
 ): V5SessionPlan {
   if (session === undefined) return { mode: 'none' }
+  if (session.reseed === true) {
+    // Reseed: replay the current flattened transcript as a first-turn prompt,
+    // but keep the session's conversation/turn ids. The transcript itself is
+    // the prompt, so neither the image marker, budget nor tool-context guards
+    // below apply to this round.
+    return {
+      mode: 'reseed',
+      session: { ...session, kind: 'user', contextId: null, historyIdList: [], userText: '' },
+      prompt: fitPromptBudget(rawMessages, flattenForV5(rawMessages), budget),
+    }
+  }
   if (session.kind === 'tool') {
     // A continuation without its context/ids cannot be bound to the
     // conversation; guessing one is worse than a fork the gateway is told about.
@@ -796,12 +811,12 @@ function buildAgentV5BodyScaled(
       sessionEcho: { kind: 'session' },
     }
   }
-  const sessionUser = plan.mode === 'user' ? plan.session : undefined
+  const sessionUser = plan.mode === 'user' || plan.mode === 'reseed' ? plan.session : undefined
   // ONE source for the prompt: `input.user_message.messages[0].text_content`,
   // `render_context.variables.input` and `raw_input` are all this value. Writing
   // the flattened text into the variables while the messages carry the session
   // text is the exact corruption this single binding prevents.
-  const prompt = plan.mode === 'user'
+  const prompt = plan.mode === 'user' || plan.mode === 'reseed'
     ? plan.prompt
     : fitPromptBudget(rawMessages, flattenForV5(rawMessages), budget)
   // Budget clipping may remove an image marker from a long current-turn
@@ -1196,7 +1211,7 @@ async function unwrapCalls(
       pushReal(
         c.id || `call_${randomBytes(8).toString('hex')}`,
         declared.name,
-        JSON.stringify(resolvedArgs),
+        JSON.stringify(adaptToolArgs(declared, resolvedArgs)),
         c.name,
       )
       continue
@@ -1206,7 +1221,7 @@ async function unwrapCalls(
     pushReal(
       c.id || `call_${randomBytes(8).toString('hex')}`,
       declared.name,
-      JSON.stringify(adaptQuestionArgs(c.args, c.name, declared.name)),
+      JSON.stringify(adaptQuestionArgs(adaptToolArgs(declared, c.args), c.name, declared.name)),
       c.name,
     )
   }
