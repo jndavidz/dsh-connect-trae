@@ -30,7 +30,7 @@ await transport.sessionUsage(sessionId, signal)       // -> TraeSessionUsage | u
 - 入参：OpenAI Chat Completions 请求体（对象或 JSON 字符串）。
 - 返回：`{ ok: true, response }`，`response.body` 为命名 SSE 流（`output` / `token_usage` / `done` / `error`，与上游一致）；失败为 `{ ok: false, status, kind, message }`。
 - 通道路由（完整保留 4.20.7 逻辑）：
-  1. **v5 主通道** `POST /api/agent/v5/generate`（客户端头 `3.4.44` / version code `20261222`；AES-256-GCM `x-request-pin` + `x-requested-at` AAD 密封请求体；`run_context` 模板；ToolSearch / DeferExecuteTool 内部续轮；`parent_agent_run_id` 子代理事件过滤；工具参数分片合并 + 多轮 transcript 拍平；`finish_reason` 与预算裁剪）。
+  1. **v5 主通道** `POST /api/agent/v5/generate`（客户端头 `3.4.46` / version code `20261222`；AES-256-GCM `x-request-pin` + `x-requested-at` AAD 密封请求体；`run_context` 模板；ToolSearch / DeferExecuteTool 内部续轮——含混合发现轮在同一 v5 会话内闭环（issue #169：`ToolSearch` 回发现结果、同轮真实调用回「本轮未执行，请现在重新发起」、`exec_tools` 回四键桌面完成信封，模型重发后才下发，共用 10 轮发现上限；独立开关 `TRAE_MIXED_DISCOVERY=off` 回退旧下发行为）；`parent_agent_run_id` 子代理事件过滤；工具参数分片合并 + 多轮 transcript 拍平；`finish_reason` 与预算裁剪）。
   2. v5 返回 `403 + 4011 access_rejected [U002]`、`404`、`5900000` 时回退 **agent-v3** `POST /api/agent/v3/create_agent_task`（同一套 AES-256-GCM 密封/模板/tool/图片上传/SSE 转换）；普通 `403/4011` 限流按 `429 soft_rate` 终结，不跨通道重放（4011 可恢复、不拉黑）。
   3. v3 返回 `403 + 4011/U002` 时回退 **legacy** `POST /api/agent/v3/llm_utils_chat`（`prepareSoloBody` + 工具 schema 归一化）。
   - **4026**（`no consumed history prefix available for compaction`）：HTTP 4026 时以 0.5 倍预算重发 v5；流内 `event:error code=4026` 且尚未输出可见内容时，清空 `context_id` / `history_id_list` / `conversation_id` / `agent_run_id` / 累计 usage 后重发。
@@ -75,7 +75,7 @@ cd standalone && bun install            # 或 npm install
 npm run typecheck                      # tsc -p tsconfig.json --noEmit
 npm run build                          # tsc -p tsconfig.json
 
-# 3) standalone 契约测试（10 passed）
+# 3) standalone 契约测试（2 files / 79 passed）
 npm test
 
 # 4) 上游相关单测（需临时把 devDependencies 暴露到仓库根）
@@ -87,11 +87,12 @@ cd .. && ln -s standalone/node_modules node_modules
 rm node_modules
 ```
 
-已验证结果（2026-12-30，本机 Node v22.23.2）：
+已验证结果（2027-01-01，本机 Node v22.23.2）：
 
 - `standalone` 类型检查/编译：通过。
-- standalone 契约测试：**10 passed**。
-- 上游单测：**9 个核心 spec 233 passed**（agent-v5 38、agent-v3 39、catalog 66、solo 32、identity 22、refresh 11、protocol 11、decrypt 8、sse 6 —— 覆盖 v5/v3 协议、工具调用、4011/4026 重试与回退）；追加 `solo-bridge` 45、`model-probe` 23、`pool-4011-heal` 4，共 **72 passed**。合计 **305 passed，0 failed**。
+- standalone 契约测试：**2 files / 79 passed**（`transport.spec.ts` 10 + `v5-session.spec.ts` 69；含混合发现轮同会话闭环、`exec_tools` 四键信封、缺 `context_id` 报 `V5_NO_CONTEXT`、模型不重发直接给最终文字、纯搜索 `stop` 闭环、`mixedDiscovery=false` 回退）。
+- 上游 `tests/agent-v5.spec.ts`（**未纳入离线门禁**，不要在子模块根直接跑整套 vitest）：**46 项：41 passed + 5 项 HEAD 基线陈旧失败**（版本头、全量能力表、`upstream_name` 外观、未声明工具错误码、旧中止用例；基线 HEAD 同样 5 项失败，本轮未新增失败）。
+- 其余上游 spec 基线（2026-12-30 记录）：9 个核心 spec 233 passed（agent-v5 38、agent-v3 39、catalog 66、solo 32、identity 22、refresh 11、protocol 11、decrypt 8、sse 6）；追加 `solo-bridge` 45、`model-probe` 23、`pool-4011-heal` 4，共 72 passed；合计 305 passed（历史基线，未随本轮重跑）。
 - 依赖 DSH 宿主包的 `account-pool*.spec.ts` 不在独立核心范围内（需 `@deepseek-ai/dsh-*`）。
 
 ## 待确认

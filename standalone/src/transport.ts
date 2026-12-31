@@ -112,6 +112,12 @@ export interface TraeTransportOptions {
    * and the legacy text-only rejection of unsupported tools.
    */
   toolCompat?: boolean
+  /**
+   * Mixed discovery-round closure switch (default on). `false` (or
+   * `TRAE_MIXED_DISCOVERY=off`) restores immediate delivery of real tools in a
+   * mixed ToolSearch round (legacy issue #169 behaviour for rollback).
+   */
+  mixedDiscovery?: boolean
   /** Optional diagnostic hook. Never receives token material from this module. */
   log?: (message: string, detail?: unknown) => void
 }
@@ -305,6 +311,7 @@ export function createTraeTransport(options: TraeTransportOptions): TraeTranspor
     ...options.log === undefined ? {} : { log: options.log },
     ...options.execEnvelope === undefined ? {} : { execEnvelope: options.execEnvelope },
     ...options.toolCompat === undefined ? {} : { toolCompat: options.toolCompat },
+    ...options.mixedDiscovery === undefined ? {} : { mixedDiscovery: options.mixedDiscovery },
     // Always enable the CN chain (v5 -> v3 -> legacy) for the standalone core.
     agentV3: true,
     ...catalogFunctions === undefined ? {} : { directoryFunctions: catalogFunctions },

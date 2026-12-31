@@ -41,6 +41,8 @@ export interface AgentV3ClientOptions {
     execEnvelope?: string;
     /** Desktop tool compatibility switch (default on); `false` or `TRAE_DESKTOP_TOOL_COMPAT=off` restores the legacy behaviour. */
     toolCompat?: boolean;
+    /** Mixed discovery-round closure switch (default on); `false` or `TRAE_MIXED_DISCOVERY=off` restores immediate delivery (issue #169 risk). */
+    mixedDiscovery?: boolean;
 }
 /** The slice of TraeSoloUpstreamClient this transport needs. */
 export interface TraeAgentV3Client {

@@ -691,6 +691,10 @@ function buildAgentV5BodyWithBudgetScale(payload, model, credential, identity, i
 function resolveToolCompat(explicit) {
     return explicit ?? (String(process.env['TRAE_DESKTOP_TOOL_COMPAT'] ?? '').trim().toLowerCase() !== 'off');
 }
+/** 混合发现轮同会话闭环开关：显式值优先；缺省读 `TRAE_MIXED_DISCOVERY`（仅 `off` 关闭，默认开）。 */
+function resolveMixedDiscovery(explicit) {
+    return explicit ?? (String(process.env['TRAE_MIXED_DISCOVERY'] ?? '').trim().toLowerCase() !== 'off');
+}
 export function buildAgentV5Body(payload, model, credential, identity, imageIds, opts = {}) {
     // `execEnvelope` 只影响流内恢复续轮的信封形状，不改变首轮请求体；接收以保持接口对称。
     void opts.execEnvelope;
@@ -789,6 +793,25 @@ function buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, 
             ? undefined
             : plan.mode === 'degraded' ? { kind: 'degraded', reason: plan.reason } : { kind: 'session' },
     };
+}
+/** Names requested by a ToolSearch call (accepts the four captured arg shapes). */
+function toolSearchWanted(args) {
+    if (Array.isArray(args['tool_names']))
+        return args['tool_names'];
+    if (Array.isArray(args['names']))
+        return args['names'];
+    if (args['tool_name'] !== undefined)
+        return [args['tool_name']];
+    if (args['query'] !== undefined)
+        return [args['query']];
+    return [];
+}
+/** Target label used in the "not executed this round" receipt of a mixed discovery round. */
+function pendingToolLabel(call) {
+    if (call.name === 'DeferExecuteTool') {
+        return String(call.args['toolName'] ?? call.args['tool_name'] ?? call.args['name'] ?? '').trim() || call.name;
+    }
+    return call.name;
 }
 function toolSearchResultText(names, tools) {
     const list = Array.isArray(names) ? names : [names];
@@ -1097,6 +1120,7 @@ async function unwrapCalls(parsed, tools, toolCompat = true) {
     const searches = [];
     const unmatched = [];
     const unmatchedByCall = new Map();
+    const execTargets = new Map();
     let invalid = 0;
     const markUnmatched = (call, name) => {
         unmatched.push(name);
@@ -1128,11 +1152,13 @@ async function unwrapCalls(parsed, tools, toolCompat = true) {
                 if (shellTool !== undefined && String(c.args['code']).trim() !== '') {
                     const cmd = buildExecShimCommand(String(c.args['code']));
                     pushReal(c.id || `call_${randomBytes(8).toString('hex')}`, shellTool.name, JSON.stringify(adaptToolArgs(shellTool, { command: cmd })), c.name);
+                    execTargets.set(c, [shellTool.name]);
                     continue;
                 }
                 markUnmatched(c, 'exec_tools');
                 continue;
             }
+            const execNames = [];
             for (const sub of subs) {
                 const resolved = resolveDesktopCall(tools, sub.name, sub.args, toolCompat);
                 if (resolved === undefined) {
@@ -1140,7 +1166,10 @@ async function unwrapCalls(parsed, tools, toolCompat = true) {
                     continue;
                 }
                 pushReal(c.id || `call_${randomBytes(8).toString('hex')}`, resolved.declared.name, JSON.stringify(resolved.args), c.name);
+                execNames.push(resolved.declared.name);
             }
+            if (execNames.length > 0)
+                execTargets.set(c, execNames);
             continue;
         }
         if (c.name === 'DeferExecuteTool') {
@@ -1175,7 +1204,7 @@ async function unwrapCalls(parsed, tools, toolCompat = true) {
         }
         pushReal(c.id || `call_${randomBytes(8).toString('hex')}`, resolved.declared.name, JSON.stringify(resolved.args), c.name);
     }
-    return { real: realCalls, searches, invalid, unmatched, unmatchedByCall };
+    return { real: realCalls, searches, invalid, unmatched, unmatchedByCall, execTargets };
 }
 function classifyV5Failure(status, body) {
     let code;
@@ -1417,6 +1446,23 @@ function translateV5Response(initial, context) {
                     }
                     return nextRes;
                 };
+                /** Shared discovery continuation path: pure ToolSearch rounds and mixed
+                 *  discovery rounds draw from the same `discoveryRounds` budget. */
+                const continueDiscoveryRound = async (toolResults, onContinue) => {
+                    if (discoveryRounds >= MAX_DISCOVERY_ROUNDS) {
+                        emitAggUsage();
+                        emitError('Trae v5 工具发现轮次超出上限', 'V5_TOOL_DISCOVERY_EXHAUSTED');
+                        return undefined;
+                    }
+                    if (ctxId === '') {
+                        emitAggUsage();
+                        emitError('Trae v5 未返回用于续轮的 context_id', 'V5_NO_CONTEXT');
+                        return undefined;
+                    }
+                    discoveryRounds += 1;
+                    onContinue?.();
+                    return await continueWithToolResults(toolResults, 'discovery');
+                };
                 for (;;) {
                     if (closed)
                         return;
@@ -1624,7 +1670,7 @@ function translateV5Response(initial, context) {
                         }
                         parsedCalls.push({ id: slot.id, name: slot.name, args });
                     }
-                    const { real, searches, invalid, unmatched, unmatchedByCall } = await unwrapCalls(parsedCalls, context.tools, context.toolCompat);
+                    const { real, searches, invalid, unmatched, unmatchedByCall, execTargets } = await unwrapCalls(parsedCalls, context.tools, context.toolCompat);
                     if (incompleteCalls > 0 || invalid > 0) {
                         emitError('Trae v5 returned an incomplete tool call; it was not executed', 'V5_INCOMPLETE_TOOL_CALL');
                         closed = true;
@@ -1643,7 +1689,7 @@ function translateV5Response(initial, context) {
                         controller.close();
                         return;
                     }
-                    if (context.toolCompat && finishReason === 'tool_calls' && unmatched.length > 0 && parsedCalls.length > 0) {
+                    if (context.toolCompat && !HARD_FINISH_REASONS.has(finishReason) && unmatched.length > 0 && parsedCalls.length > 0) {
                         if (recoveryRounds >= MAX_RECOVERY_ROUNDS) {
                             emitAggUsage();
                             emitError('Trae v5 工具错误恢复轮次超出上限', 'V5_TOOL_RECOVERY_EXHAUSTED');
@@ -1670,12 +1716,7 @@ function translateV5Response(initial, context) {
                         const failureResults = parsedCalls.map(c => {
                             const id = c.id || `call_${randomBytes(8).toString('hex')}`;
                             if (c.name === 'ToolSearch') {
-                                const a = c.args;
-                                const wanted = Array.isArray(a['tool_names']) ? a['tool_names']
-                                    : Array.isArray(a['names']) ? a['names']
-                                        : a['tool_name'] !== undefined ? [a['tool_name']]
-                                            : a['query'] !== undefined ? [a['query']] : [];
-                                return { toolCallId: id, name: 'ToolSearch', content: toolSearchResultText(wanted, context.tools) };
+                                return { toolCallId: id, name: 'ToolSearch', content: toolSearchResultText(toolSearchWanted(c.args), context.tools) };
                             }
                             if (c.name === 'exec_tools') {
                                 const targets = unmatchedByCall.get(c) ?? ['exec_tools'];
@@ -1720,42 +1761,72 @@ function translateV5Response(initial, context) {
                         return;
                     }
                     if (searches.length > 0 && real.length > 0) {
-                        // ToolSearch is only an internal discovery step. When the same
-                        // round already contains a real client tool, deliver that tool and
-                        // abandon this short-lived server context; the next DSH turn starts
-                        // a fresh v5 request with the full transcript, so no dangling
-                        // ToolSearch receipt is reused (issue #169).
-                        context.log?.('issue #169: mixed v5 discovery round; delivering real tools without an extra discovery continuation', { searches: searches.length, tools: real.length });
+                        if (!context.mixedDiscovery) {
+                            // Legacy behaviour (`TRAE_MIXED_DISCOVERY=off`): deliver the real
+                            // tools immediately without answering the hidden ToolSearch call.
+                            // The next tool continuation then hits 5300001 (issue #169).
+                            context.log?.('issue #169: mixed v5 discovery round; mixedDiscovery off; delivering real tools without an extra discovery continuation', { searches: searches.length, tools: real.length });
+                        }
+                        else if (!HARD_FINISH_REASONS.has(finishReason)) {
+                            // issue #169: ToolSearch is an internal discovery step and still
+                            // needs a matching tool_result. When the model puts real client
+                            // calls in the same round, do not deliver them yet: answer every
+                            // source call in-place (ToolSearch with its discovery text, real
+                            // calls as "not executed") and continue the same upstream session.
+                            // The model then re-issues the real call; the client sees only that
+                            // re-issued call and the next turn matches every source call once.
+                            const pending = parsedCalls.map(c => {
+                                const id = c.id || `call_${randomBytes(8).toString('hex')}`;
+                                if (c.name === 'ToolSearch') {
+                                    return { toolCallId: id, name: 'ToolSearch', content: toolSearchResultText(toolSearchWanted(c.args), context.tools) };
+                                }
+                                if (c.name === 'exec_tools') {
+                                    const targets = execTargets.get(c) ?? ['exec_tools'];
+                                    const variant = context.execEnvelopeVariant;
+                                    const parts = targets.map(name => ({
+                                        toolCallId: id,
+                                        name,
+                                        content: `这一轮包含工具发现，你的 ${name} 调用本轮未执行；工具定义已返回，请现在重新发起。`,
+                                    }));
+                                    return {
+                                        toolCallId: id,
+                                        name: c.name,
+                                        content: variant === 'off'
+                                            ? parts.map(part => part.content).join('\n')
+                                            : buildExecToolsContent({ parts, wallTimeMs: 0, variant }),
+                                    };
+                                }
+                                return {
+                                    toolCallId: id,
+                                    name: c.name,
+                                    content: `这一轮包含工具发现，你的 ${pendingToolLabel(c)} 调用本轮未执行；工具定义已返回，请现在重新发起。`,
+                                };
+                            });
+                            const nextRes = await continueDiscoveryRound(pending, () => {
+                                context.log?.('issue #169: mixed v5 discovery round; answering all source calls and continuing for real tools', {
+                                    searches: searches.length,
+                                    tools: real.length,
+                                    names: real.map(call => call.function.name),
+                                    upstreamNames: parsedCalls.map(call => call.name),
+                                    results: pending.length,
+                                });
+                            });
+                            if (nextRes !== undefined) {
+                                resp = nextRes;
+                                continue;
+                            }
+                            closed = true;
+                            controller.close();
+                            return;
+                        }
                     }
-                    if (finishReason === 'tool_calls' && searches.length > 0 && real.length === 0) {
-                        if (discoveryRounds >= MAX_DISCOVERY_ROUNDS) {
-                            emitAggUsage();
-                            emitError('Trae v5 工具发现轮次超出上限', 'V5_TOOL_DISCOVERY_EXHAUSTED');
-                            closed = true;
-                            controller.close();
-                            return;
-                        }
-                        if (ctxId === '') {
-                            emitAggUsage();
-                            emitError('Trae v5 未返回用于续轮的 context_id', 'V5_NO_CONTEXT');
-                            closed = true;
-                            controller.close();
-                            return;
-                        }
-                        const discoveries = searches.map(c => {
-                            const a = c.args;
-                            const names = Array.isArray(a['tool_names']) ? a['tool_names']
-                                : Array.isArray(a['names']) ? a['names']
-                                    : a['tool_name'] !== undefined ? [a['tool_name']]
-                                        : a['query'] !== undefined ? [a['query']] : [];
-                            return {
-                                toolCallId: c.id || `call_${randomBytes(8).toString('hex')}`,
-                                name: 'ToolSearch',
-                                content: toolSearchResultText(names, context.tools),
-                            };
-                        });
-                        discoveryRounds += 1;
-                        const nextRes = await continueWithToolResults(discoveries, 'discovery');
+                    if (!HARD_FINISH_REASONS.has(finishReason) && searches.length > 0 && real.length === 0) {
+                        const discoveries = searches.map(c => ({
+                            toolCallId: c.id || `call_${randomBytes(8).toString('hex')}`,
+                            name: 'ToolSearch',
+                            content: toolSearchResultText(toolSearchWanted(c.args), context.tools),
+                        }));
+                        const nextRes = await continueDiscoveryRound(discoveries);
                         if (nextRes !== undefined) {
                             resp = nextRes;
                             continue;
@@ -1847,6 +1918,7 @@ export async function runTraeAgentV5Chat(client, bodyJson, signal, requestedMode
     }
     const url = traeEndpoint(REGION_GATEWAYS.cn.chat, TRAE_AGENT_V5_PATH);
     const toolCompat = resolveToolCompat(options.toolCompat);
+    const mixedDiscovery = resolveMixedDiscovery(options.mixedDiscovery);
     const execEnvelopeVariant = normalizeExecEnvelopeVariant(options.execEnvelope ?? process.env['TRAE_DESKTOP_EXEC_ENVELOPE']).variant;
     const sendWithBudgetScale = async (scale) => {
         const built = buildAgentV5BodyWithBudgetScale(payload, requested, credential, identity, imageIds, scale, toolCompat);
@@ -1911,6 +1983,7 @@ export async function runTraeAgentV5Chat(client, bodyJson, signal, requestedMode
             ...(options.log === undefined ? {} : { log: options.log }),
             execEnvelopeVariant,
             toolCompat,
+            mixedDiscovery,
             modelLabel: requested,
             // Derived from the body that was actually sent, not from "v5_session is
             // present": a forked (degraded) round must not report session state.

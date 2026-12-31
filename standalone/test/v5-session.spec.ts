@@ -855,6 +855,29 @@ describe('bridge desktop tool compatibility and recovery', () => {
     expect(names).toContain('done')
   })
 
+  it('closes a pure ToolSearch round ending in stop inside the same session', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([
+      sse([
+        ['context_config', { context_id: 'ctx_demo_1' }],
+        ['tool_call_delta', { tool_call_id: 'ts_stop', tool_name: 'ToolSearch', arguments_delta: '{"tool_names":["bash"]}' }],
+        ['request_completion', { status: 'completed', finish_reason: 'stop' }],
+      ]),
+      sse(ANSWER_FRAMES),
+    ], calls), desktopSession())
+
+    expect(calls).toHaveLength(2)
+    const continuation = unsealed(calls[1]!)
+    expect(continuation['context_id']).toBe('ctx_demo_1')
+    const results = continuation['input']['tool_results']['results'] as Array<Record<string, any>>
+    expect(results).toHaveLength(1)
+    expect(results[0]).toMatchObject({ tool_call_id: 'ts_stop', tool_name: 'ToolSearch' })
+    expect(String(results[0]!['content'])).toContain('## bash')
+    expect(text).toContain('pong')
+    expect(emittedErrors(text)).toHaveLength(0)
+    expect(emittedToolCalls(text)).toHaveLength(0)
+  })
+
   it('stops ToolSearch discovery after ten continuations and reports V5_TOOL_DISCOVERY_EXHAUSTED', async () => {
     const searchRound = (n: number): Response => {
       const frames: Array<[string, unknown]> = []
@@ -1004,7 +1027,7 @@ async function runChat(client: TraeAgentV3Client, session?: Record<string, unkno
 async function runChatWith(client: TraeAgentV3Client, payload: Record<string, unknown>): Promise<string> {
   const result = await runTraeAgentV5Chat(client, JSON.stringify(payload))
   expect(result.ok).toBe(true)
-  if (result === undefined || !result.ok) throw new Error('v5 chat failed')
+  if (result === undefined || !result.ok) throw new Error(`v5 chat failed: ${JSON.stringify(result)}`)
   return await result.response.text()
 }
 
@@ -1122,6 +1145,224 @@ describe('v5_session state reported to the gateway', () => {
       .filter(chunk => chunk.startsWith('event: token_usage'))
       .map(chunk => JSON.parse(chunk.slice(chunk.indexOf('data: ') + 6)) as Record<string, unknown>)
     expect((zeroFirstUsages[0]?.['prompt_tokens_details'] as Record<string, unknown>)['cached_tokens']).toBe(256)
+  })
+
+  it('closes a mixed ToolSearch + real tool round inside the same v5 session without reporting degraded', async () => {
+    const calls: CapturedCall[] = []
+    const bashTool = {
+      type: 'function',
+      function: { name: 'bash', description: 'run a command', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
+    }
+    const text = await runChatWith(clientReturning([
+      sse([
+        ['context_config', { context_id: 'ctx_mix_1' }],
+        ['history', { history: { history_id: 'hist_mix_1', conversation_id: 'conv_mix_1', agent_run_id: 'arun_mix_1' } }],
+        ['token_usage', { prompt_tokens: 40, completion_tokens: 3 }],
+        ['tool_call_delta', { tool_call_id: 'ts_mix_1', tool_name: 'ToolSearch', arguments_delta: '{"tool_names":["bash"]}' }],
+        ['tool_call_delta', { tool_call_id: 'call_mix_1', tool_name: 'DeferExecuteTool', arguments_delta: '{"toolName":"bash","params":{"command":"echo hi"}}' }],
+        ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+      ]),
+      sse([
+        ['history', { history: { history_id: 'hist_mix_2' } }],
+        ['token_usage', { prompt_tokens: 45, completion_tokens: 4 }],
+        ['tool_call_delta', { tool_call_id: 'call_mix_2', tool_name: 'DeferExecuteTool', arguments_delta: '{"toolName":"bash","params":{"command":"echo hi"}}' }],
+        ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+      ]),
+    ], calls), payloadWithTools([bashTool], desktopSession()))
+
+    expect(calls).toHaveLength(2)
+    const first = unsealed(calls[0]!)
+    const continuation = unsealed(calls[1]!)
+    expect(continuation['context_id']).toBe('ctx_mix_1')
+    expect(continuation['history_id_list']).toEqual(['hist_mix_1'])
+    expect(continuation['turn']).toMatchObject({
+      user_message_id: first['turn']['user_message_id'],
+      conversation_id: 'conv_mix_1',
+      agent_run_id: 'arun_mix_1',
+    })
+    const results = continuation['input']['tool_results']['results'] as Array<Record<string, unknown>>
+    expect(results.map(item => item['tool_call_id'])).toEqual(['ts_mix_1', 'call_mix_1'])
+    expect(results.map(item => item['tool_name'])).toEqual(['ToolSearch', 'DeferExecuteTool'])
+    expect(String(results[0]!['content'])).toContain('## bash')
+    expect(String(results[1]!['content'])).toBe('这一轮包含工具发现，你的 bash 调用本轮未执行；工具定义已返回，请现在重新发起。')
+
+    const toolCalls = emittedToolCalls(text)
+    expect(toolCalls).toHaveLength(1)
+    expect(toolCalls[0]).toMatchObject({ id: 'call_mix_2', function: { name: 'bash', arguments: '{"command":"echo hi"}' }, upstream_name: 'DeferExecuteTool' })
+    expect(text).not.toContain('ts_mix_1')
+    expect(text).not.toContain('call_mix_1"')
+    expect(text).not.toContain('ToolSearch')
+    expect(emittedErrors(text)).toHaveLength(0)
+    expect(sessionEvents(text).some(event => typeof event === 'object' && event !== null && 'degraded' in event)).toBe(false)
+    expect(sessionEvents(text).at(-1)).toMatchObject({
+      context_id: 'ctx_mix_1',
+      history: { history_id: 'hist_mix_2', conversation_id: 'conv_mix_1', agent_run_id: 'arun_mix_1' },
+    })
+    const usages = text.split('\n\n')
+      .filter(chunk => chunk.startsWith('event: token_usage'))
+      .map(chunk => JSON.parse(chunk.slice(chunk.indexOf('data: ') + 6)) as Record<string, unknown>)
+    expect(usages).toHaveLength(1)
+    expect(usages[0]).toMatchObject({ prompt_tokens: 45, completion_tokens: 7 })
+  })
+
+  it('answers a mixed ToolSearch + exec_tools round with the desktop completion envelope before re-issuing', async () => {
+    const calls: CapturedCall[] = []
+    const bashTool = {
+      type: 'function',
+      function: { name: 'bash', description: 'run a command', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
+    }
+    const readTool = {
+      type: 'function',
+      function: { name: 'read', description: 'read a file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } },
+    }
+    const code = 'tools.bash({command: "echo hi"})\ntools.read({path: "demo.txt"})'
+    const text = await runChatWith(clientReturning([
+      sse([
+        ['context_config', { context_id: 'ctx_exec_mix' }],
+        ['history', { history: { history_id: 'hist_exec_mix_1', conversation_id: 'conv_exec_mix', agent_run_id: 'arun_exec_mix' } }],
+        ['tool_call_delta', { tool_call_id: 'ts_exec_mix', tool_name: 'ToolSearch', arguments_delta: '{"tool_names":["bash","read"]}' }],
+        ['tool_call_delta', { tool_call_id: 'call_exec_mix', tool_name: 'exec_tools', arguments_delta: JSON.stringify({ code }) }],
+        ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+      ]),
+      sse([
+        ['history', { history: { history_id: 'hist_exec_mix_2' } }],
+        ['tool_call_delta', { tool_call_id: 'call_exec_after', tool_name: 'DeferExecuteTool', arguments_delta: '{"toolName":"bash","params":{"command":"echo hi"}}' }],
+        ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+      ]),
+    ], calls), payloadWithTools([bashTool, readTool], desktopSession()))
+
+    expect(calls).toHaveLength(2)
+    const continuation = unsealed(calls[1]!)
+    expect(continuation['context_id']).toBe('ctx_exec_mix')
+    const results = continuation['input']['tool_results']['results'] as Array<Record<string, any>>
+    expect(results.map(item => item['tool_name'])).toEqual(['ToolSearch', 'exec_tools'])
+    expect(String(results[0]!['content'])).toContain('## bash')
+    expect(String(results[0]!['content'])).toContain('## read')
+
+    const envelope = JSON.parse(String(results[1]!['content'])) as Record<string, any>
+    expect(Object.keys(envelope)).toEqual(['output', 'wall_time_ms', 'code_mode_toolcall_stats', 'nested_tool_results'])
+    expect(envelope['wall_time_ms']).toBe(0)
+    expect(envelope['code_mode_toolcall_stats']).toEqual({ toolcall_count: 2, success_toolcall_count: 2 })
+    const nested = envelope['nested_tool_results'] as Array<Record<string, any>>
+    expect(nested.map(item => item['tool_name'])).toEqual(['bash', 'read'])
+    expect(nested.every(item => item['tool_call_id'] === 'call_exec_mix')).toBe(true)
+    expect(nested[0]!['content']).toBe('这一轮包含工具发现，你的 bash 调用本轮未执行；工具定义已返回，请现在重新发起。')
+    expect(nested[1]!['content']).toBe('这一轮包含工具发现，你的 read 调用本轮未执行；工具定义已返回，请现在重新发起。')
+    expect(String(envelope['output'])).toContain('这一轮包含工具发现，你的 bash 调用本轮未执行')
+    expect(String(envelope['output'])).toContain('这一轮包含工具发现，你的 read 调用本轮未执行')
+
+    const toolCalls = emittedToolCalls(text)
+    expect(toolCalls).toHaveLength(1)
+    expect(toolCalls[0]).toMatchObject({ id: 'call_exec_after', function: { name: 'bash', arguments: '{"command":"echo hi"}' } })
+    expect(emittedErrors(text)).toHaveLength(0)
+  })
+
+  it('emits V5_NO_CONTEXT once with usage and no output/done when a mixed discovery round has no context_id', async () => {
+    const calls: CapturedCall[] = []
+    const bashTool = {
+      type: 'function',
+      function: { name: 'bash', description: 'run a command', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
+    }
+    const text = await runChatWith(clientReturning([sse([
+      ['token_usage', { prompt_tokens: 10, completion_tokens: 2 }],
+      ['tool_call_delta', { tool_call_id: 'ts_mix_nc', tool_name: 'ToolSearch', arguments_delta: '{"tool_names":["bash"]}' }],
+      ['tool_call_delta', { tool_call_id: 'call_mix_nc', tool_name: 'DeferExecuteTool', arguments_delta: '{"toolName":"bash","params":{"command":"echo hi"}}' }],
+      ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+    ])], calls), payloadWithTools([bashTool], desktopSession()))
+
+    expect(calls).toHaveLength(1)
+    const errors = emittedErrors(text)
+    expect(errors).toHaveLength(1)
+    expect(errors[0]!['code']).toBe('V5_NO_CONTEXT')
+    const names = emittedEventNames(text)
+    expect(names).toContain('token_usage')
+    expect(names).toContain('error')
+    expect(names).not.toContain('output')
+    expect(names).not.toContain('done')
+    expect(names.indexOf('token_usage')).toBeLessThan(names.indexOf('error'))
+  })
+
+  it('delivers a final text answer when the model does not re-issue tools after a mixed discovery round', async () => {
+    const calls: CapturedCall[] = []
+    const bashTool = {
+      type: 'function',
+      function: { name: 'bash', description: 'run a command', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
+    }
+    const text = await runChatWith(clientReturning([
+      sse([
+        ['context_config', { context_id: 'ctx_mix_text' }],
+        ['history', { history: { history_id: 'hist_mix_text_1', conversation_id: 'conv_mix_text', agent_run_id: 'arun_mix_text' } }],
+        ['tool_call_delta', { tool_call_id: 'ts_mix_text', tool_name: 'ToolSearch', arguments_delta: '{"tool_names":["bash"]}' }],
+        ['tool_call_delta', { tool_call_id: 'call_mix_text', tool_name: 'DeferExecuteTool', arguments_delta: '{"toolName":"bash","params":{"command":"echo hi"}}' }],
+        ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+      ]),
+      sse([
+        ['history', { history: { history_id: 'hist_mix_text_2' } }],
+        ['output_text_delta', { delta: '无需执行工具，直接回答。' }],
+        ['request_completion', { status: 'completed', finish_reason: 'stop' }],
+      ]),
+    ], calls), payloadWithTools([bashTool], desktopSession()))
+
+    expect(calls).toHaveLength(2)
+    const continuation = unsealed(calls[1]!)
+    expect((continuation['input']['tool_results']['results'] as unknown[])).toHaveLength(2)
+    expect(emittedToolCalls(text)).toHaveLength(0)
+    expect(emittedErrors(text)).toHaveLength(0)
+    expect(text).toContain('无需执行工具，直接回答。')
+    expect(emittedEventNames(text)).toContain('done')
+    expect(sessionEvents(text).at(-1)).toMatchObject({
+      context_id: 'ctx_mix_text',
+      history: { history_id: 'hist_mix_text_2' },
+    })
+  })
+
+  it('keeps legacy immediate delivery when mixedDiscovery is explicitly off', async () => {
+    const calls: CapturedCall[] = []
+    const bashTool = {
+      type: 'function',
+      function: { name: 'bash', description: 'run a command', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
+    }
+    const text = await runChatWith(clientReturning([
+      sse([
+        ['context_config', { context_id: 'ctx_mix_off' }],
+        ['history', { history: { history_id: 'hist_mix_off', conversation_id: 'conv_mix_off', agent_run_id: 'arun_mix_off' } }],
+        ['tool_call_delta', { tool_call_id: 'ts_mix_off', tool_name: 'ToolSearch', arguments_delta: '{"tool_names":["bash"]}' }],
+        ['tool_call_delta', { tool_call_id: 'call_mix_off', tool_name: 'DeferExecuteTool', arguments_delta: '{"toolName":"bash","params":{"command":"echo hi"}}' }],
+        ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+      ]),
+    ], calls, { mixedDiscovery: false }), payloadWithTools([bashTool], desktopSession()))
+
+    expect(calls).toHaveLength(1)
+    const toolCalls = emittedToolCalls(text)
+    expect(toolCalls).toHaveLength(1)
+    expect(toolCalls[0]).toMatchObject({ id: 'call_mix_off', function: { name: 'bash' }, upstream_name: 'DeferExecuteTool' })
+    expect(text).not.toContain('ToolSearch')
+    expect(emittedErrors(text)).toHaveLength(0)
+  })
+
+  it('leaves nothing dangling for the next tool turn after a mixed discovery round', async () => {
+    const calls: CapturedCall[] = []
+    const bashTool = {
+      type: 'function',
+      function: { name: 'bash', description: 'run a command', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
+    }
+    const text = await runChatWith(clientReturning([sse(ANSWER_FRAMES)], calls), payloadWithTools([bashTool], desktopSession({
+      kind: 'tool',
+      contextId: 'ctx_mix_1',
+      historyIdList: ['hist_mix_1', 'hist_mix_2'],
+      userText: '',
+      toolResults: [{ toolCallId: 'call_mix_2', name: 'DeferExecuteTool', content: 'hi' }],
+    })))
+
+    expect(calls).toHaveLength(1)
+    const body = unsealed(calls[0]!)
+    expect(body['context_id']).toBe('ctx_mix_1')
+    expect(body['history_id_list']).toEqual(['hist_mix_1', 'hist_mix_2'])
+    const results = body['input']['tool_results']['results'] as Array<Record<string, unknown>>
+    expect(results).toHaveLength(1)
+    expect(results[0]).toMatchObject({ tool_call_id: 'call_mix_2', tool_name: 'DeferExecuteTool' })
+    expect(emittedErrors(text)).toHaveLength(0)
+    expect(emittedToolCalls(text)).toHaveLength(0)
   })
 
   it('leaves the legacy SSE stream byte-identical when v5_session is absent', async () => {
