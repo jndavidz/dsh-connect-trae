@@ -562,6 +562,31 @@ describe('bridge desktop tool compatibility and recovery', () => {
     expect(call['upstream_name']).toBe('DeleteFile')
   })
 
+  it('does not apply the DeleteFile name alias when toolCompat is false (legacy behaviour)', async () => {
+    const deleteFileTool = {
+      type: 'function',
+      function: {
+        name: 'delete_file',
+        description: 'delete a file',
+        parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+      },
+    }
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([sse([
+      ['context_config', { context_id: 'ctx_demo_1' }],
+      ['tool_call_delta', {
+        tool_call_id: 'call_del_legacy',
+        tool_name: 'DeleteFile',
+        arguments_delta: JSON.stringify({ file_path: '/tmp/x' }),
+      }],
+      ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+    ])], calls, { toolCompat: false }), payloadWithTools([deleteFileTool], desktopSession()))
+
+    expect(calls).toHaveLength(1)
+    expect(emittedToolCalls(text)).toEqual([])
+    expect(emittedOutputs(text).map(d => d['response']).filter(Boolean).join('')).toContain('当前客户端不支持桌面工具')
+  })
+
   it('answers an unsupported desktop tool as a tool error and continues to a final text answer', async () => {
     const calls: CapturedCall[] = []
     const text = await runChat(clientReturning([

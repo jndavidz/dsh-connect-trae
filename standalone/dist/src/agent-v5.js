@@ -766,7 +766,7 @@ function buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, 
     // legacy DSH body 与 toolCompat=off 保持旧行为（全量 DESKTOP 表 + 客户端工具）。
     cap['available_tool_list'] = plan.mode === 'none' || !toolCompat
         ? [...DESKTOP_346_TOOL_LIST, ...tools.keys()]
-        : bridgeAdvertisedTools(tools);
+        : bridgeAdvertisedTools(tools, toolCompat);
     if (tools.size > 0) {
         cap['mcp_tool_names'] = { client: [...tools.keys()] };
         cap['mcp_tools'] = [{
@@ -1038,11 +1038,14 @@ const DESKTOP_TO_CLIENT_ALIAS = {
     // 名字/参数别名（只有客户端真的声明了这类工具时才解析得到；绝不合成 shell 命令）。
     'DeleteFile': ['delete_file', 'deleteFile', 'remove_file'],
 };
-function resolveDeclaredOrAlias(tools, raw) {
+function resolveDeclaredOrAlias(tools, raw, toolCompat = true) {
     const direct = resolveDeclared(tools, raw) ?? resolveDeclared(tools, raw.replace(/^client_/, ''));
     if (direct !== undefined)
         return direct;
-    for (const name of DESKTOP_TO_CLIENT_ALIAS[raw.trim()] ?? []) {
+    const trimmed = raw.trim();
+    // `DeleteFile` 行只是名字别名，受 TRAE_DESKTOP_TOOL_COMPAT 门控：开关 off 时等价于旧别名表（没有这一行）。
+    const aliases = trimmed === 'DeleteFile' && !toolCompat ? [] : (DESKTOP_TO_CLIENT_ALIAS[trimmed] ?? []);
+    for (const name of aliases) {
         const hit = resolveDeclared(tools, name);
         if (hit !== undefined)
             return hit;
@@ -1051,19 +1054,19 @@ function resolveDeclaredOrAlias(tools, raw) {
 }
 /** 桌面工具可执行判定：广告（bridgeAdvertisedTools）与派发（resolveDesktopCall）共用同一处，
  *  保证"广告出来的工具一定能派发"。`exec_tools`/`DeferExecuteTool` 只在客户端声明了工具时可用。 */
-function desktopToolExecutable(name, tools) {
+function desktopToolExecutable(name, tools, toolCompat = true) {
     if (name === 'exec_tools' || name === 'DeferExecuteTool')
         return tools.size > 0;
-    const declared = resolveDeclaredOrAlias(tools, name);
+    const declared = resolveDeclaredOrAlias(tools, name, toolCompat);
     return declared !== undefined && !TOOL_DISCOVERY.has(declared.name);
 }
 /** Resolve a desktop tool to a declared client tool plus client-schema args.
  *  Covers name aliases (DESKTOP_TO_CLIENT_ALIAS) and parameter aliases only.
  *  可执行判定复用 `desktopToolExecutable`，与能力广告同一处，保证"广告的必可派发"。 */
-function resolveDesktopCall(tools, rawName, rawArgs) {
-    if (!desktopToolExecutable(rawName, tools))
+function resolveDesktopCall(tools, rawName, rawArgs, toolCompat = true) {
+    if (!desktopToolExecutable(rawName, tools, toolCompat))
         return undefined;
-    const declared = resolveDeclaredOrAlias(tools, rawName);
+    const declared = resolveDeclaredOrAlias(tools, rawName, toolCompat);
     if (declared === undefined)
         return undefined;
     return { declared, args: adaptQuestionArgs(adaptToolArgs(declared, rawArgs), rawName, declared.name) };
@@ -1072,7 +1075,7 @@ function resolveDesktopCall(tools, rawName, rawArgs) {
  *  by this client (same predicate as dispatch). The captured desktop client list
  *  is kept for the legacy DSH body, but unseen desktop tools must not be offered
  *  to the model. */
-function bridgeAdvertisedTools(tools) {
+function bridgeAdvertisedTools(tools, toolCompat = true) {
     const out = [];
     const seen = new Set();
     const add = (name) => {
@@ -1082,14 +1085,14 @@ function bridgeAdvertisedTools(tools) {
         out.push(name);
     };
     for (const name of DESKTOP_346_TOOL_LIST) {
-        if (desktopToolExecutable(name, tools))
+        if (desktopToolExecutable(name, tools, toolCompat))
             add(name);
     }
     for (const name of tools.keys())
         add(name);
     return out;
 }
-async function unwrapCalls(parsed, tools) {
+async function unwrapCalls(parsed, tools, toolCompat = true) {
     const realCalls = [];
     const searches = [];
     const unmatched = [];
@@ -1131,7 +1134,7 @@ async function unwrapCalls(parsed, tools) {
                 continue;
             }
             for (const sub of subs) {
-                const resolved = resolveDesktopCall(tools, sub.name, sub.args);
+                const resolved = resolveDesktopCall(tools, sub.name, sub.args, toolCompat);
                 if (resolved === undefined) {
                     markUnmatched(c, sub.name);
                     continue;
@@ -1157,7 +1160,7 @@ async function unwrapCalls(parsed, tools) {
                 continue;
             }
             const resolvedArgs = params;
-            const resolved = resolveDesktopCall(tools, tn, resolvedArgs);
+            const resolved = resolveDesktopCall(tools, tn, resolvedArgs, toolCompat);
             if (resolved === undefined) {
                 markUnmatched(c, tn || c.name);
                 continue;
@@ -1165,7 +1168,7 @@ async function unwrapCalls(parsed, tools) {
             pushReal(c.id || `call_${randomBytes(8).toString('hex')}`, resolved.declared.name, JSON.stringify(resolved.args), c.name);
             continue;
         }
-        const resolved = resolveDesktopCall(tools, c.name, c.args);
+        const resolved = resolveDesktopCall(tools, c.name, c.args, toolCompat);
         if (resolved === undefined) {
             markUnmatched(c, c.name);
             continue;
@@ -1567,7 +1570,7 @@ function translateV5Response(initial, context) {
                         }
                         parsedCalls.push({ id: slot.id, name: slot.name, args });
                     }
-                    const { real, searches, invalid, unmatched, unmatchedByCall } = await unwrapCalls(parsedCalls, context.tools);
+                    const { real, searches, invalid, unmatched, unmatchedByCall } = await unwrapCalls(parsedCalls, context.tools, context.toolCompat);
                     if (incompleteCalls > 0 || invalid > 0) {
                         emitError('Trae v5 returned an incomplete tool call; it was not executed', 'V5_INCOMPLETE_TOOL_CALL');
                         closed = true;

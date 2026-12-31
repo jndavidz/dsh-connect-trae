@@ -881,7 +881,7 @@ function buildAgentV5BodyScaled(
   // legacy DSH body 与 toolCompat=off 保持旧行为（全量 DESKTOP 表 + 客户端工具）。
   cap['available_tool_list'] = plan.mode === 'none' || !toolCompat
     ? [...DESKTOP_346_TOOL_LIST, ...tools.keys()]
-    : bridgeAdvertisedTools(tools)
+    : bridgeAdvertisedTools(tools, toolCompat)
   if (tools.size > 0) {
     cap['mcp_tool_names'] = { client: [...tools.keys()] }
     cap['mcp_tools'] = [{
@@ -1127,10 +1127,13 @@ const DESKTOP_TO_CLIENT_ALIAS: Readonly<Record<string, readonly string[]>> = {
   'DeleteFile': ['delete_file', 'deleteFile', 'remove_file'],
 }
 
-function resolveDeclaredOrAlias(tools: Map<string, V5Tool>, raw: string): V5Tool | undefined {
+function resolveDeclaredOrAlias(tools: Map<string, V5Tool>, raw: string, toolCompat = true): V5Tool | undefined {
   const direct = resolveDeclared(tools, raw) ?? resolveDeclared(tools, raw.replace(/^client_/, ''))
   if (direct !== undefined) return direct
-  for (const name of DESKTOP_TO_CLIENT_ALIAS[raw.trim()] ?? []) {
+  const trimmed = raw.trim()
+  // `DeleteFile` 行只是名字别名，受 TRAE_DESKTOP_TOOL_COMPAT 门控：开关 off 时等价于旧别名表（没有这一行）。
+  const aliases = trimmed === 'DeleteFile' && !toolCompat ? [] : (DESKTOP_TO_CLIENT_ALIAS[trimmed] ?? [])
+  for (const name of aliases) {
     const hit = resolveDeclared(tools, name)
     if (hit !== undefined) return hit
   }
@@ -1139,18 +1142,18 @@ function resolveDeclaredOrAlias(tools: Map<string, V5Tool>, raw: string): V5Tool
 
 /** 桌面工具可执行判定：广告（bridgeAdvertisedTools）与派发（resolveDesktopCall）共用同一处，
  *  保证"广告出来的工具一定能派发"。`exec_tools`/`DeferExecuteTool` 只在客户端声明了工具时可用。 */
-function desktopToolExecutable(name: string, tools: Map<string, V5Tool>): boolean {
+function desktopToolExecutable(name: string, tools: Map<string, V5Tool>, toolCompat = true): boolean {
   if (name === 'exec_tools' || name === 'DeferExecuteTool') return tools.size > 0
-  const declared = resolveDeclaredOrAlias(tools, name)
+  const declared = resolveDeclaredOrAlias(tools, name, toolCompat)
   return declared !== undefined && !TOOL_DISCOVERY.has(declared.name)
 }
 
 /** Resolve a desktop tool to a declared client tool plus client-schema args.
  *  Covers name aliases (DESKTOP_TO_CLIENT_ALIAS) and parameter aliases only.
  *  可执行判定复用 `desktopToolExecutable`，与能力广告同一处，保证"广告的必可派发"。 */
-function resolveDesktopCall(tools: Map<string, V5Tool>, rawName: string, rawArgs: Record<string, unknown>): ResolvedDesktopCall | undefined {
-  if (!desktopToolExecutable(rawName, tools)) return undefined
-  const declared = resolveDeclaredOrAlias(tools, rawName)
+function resolveDesktopCall(tools: Map<string, V5Tool>, rawName: string, rawArgs: Record<string, unknown>, toolCompat = true): ResolvedDesktopCall | undefined {
+  if (!desktopToolExecutable(rawName, tools, toolCompat)) return undefined
+  const declared = resolveDeclaredOrAlias(tools, rawName, toolCompat)
   if (declared === undefined) return undefined
   return { declared, args: adaptQuestionArgs(adaptToolArgs(declared, rawArgs), rawName, declared.name) }
 }
@@ -1159,7 +1162,7 @@ function resolveDesktopCall(tools: Map<string, V5Tool>, rawName: string, rawArgs
  *  by this client (same predicate as dispatch). The captured desktop client list
  *  is kept for the legacy DSH body, but unseen desktop tools must not be offered
  *  to the model. */
-function bridgeAdvertisedTools(tools: Map<string, V5Tool>): string[] {
+function bridgeAdvertisedTools(tools: Map<string, V5Tool>, toolCompat = true): string[] {
   const out: string[] = []
   const seen = new Set<string>()
   const add = (name: string): void => {
@@ -1168,7 +1171,7 @@ function bridgeAdvertisedTools(tools: Map<string, V5Tool>): string[] {
     out.push(name)
   }
   for (const name of DESKTOP_346_TOOL_LIST) {
-    if (desktopToolExecutable(name, tools)) add(name)
+    if (desktopToolExecutable(name, tools, toolCompat)) add(name)
   }
   for (const name of tools.keys()) add(name)
   return out
@@ -1205,6 +1208,7 @@ interface UnwrappedCalls {
 async function unwrapCalls(
   parsed: readonly ParsedCall[],
   tools: Map<string, V5Tool>,
+  toolCompat = true,
 ): Promise<UnwrappedCalls> {
   const realCalls: WireCall[] = []
   const searches: ParsedCall[] = []
@@ -1249,7 +1253,7 @@ async function unwrapCalls(
         markUnmatched(c, 'exec_tools'); continue
       }
       for (const sub of subs) {
-        const resolved = resolveDesktopCall(tools, sub.name, sub.args)
+        const resolved = resolveDesktopCall(tools, sub.name, sub.args, toolCompat)
         if (resolved === undefined) { markUnmatched(c, sub.name); continue }
         pushReal(
           c.id || `call_${randomBytes(8).toString('hex')}`,
@@ -1268,7 +1272,7 @@ async function unwrapCalls(
       }
       if (params === null || typeof params !== 'object' || Array.isArray(params)) { invalid += 1; continue }
       const resolvedArgs = params as Record<string, unknown>
-      const resolved = resolveDesktopCall(tools, tn, resolvedArgs)
+      const resolved = resolveDesktopCall(tools, tn, resolvedArgs, toolCompat)
       if (resolved === undefined) { markUnmatched(c, tn || c.name); continue }
       pushReal(
         c.id || `call_${randomBytes(8).toString('hex')}`,
@@ -1278,7 +1282,7 @@ async function unwrapCalls(
       )
       continue
     }
-    const resolved = resolveDesktopCall(tools, c.name, c.args)
+    const resolved = resolveDesktopCall(tools, c.name, c.args, toolCompat)
     if (resolved === undefined) { markUnmatched(c, c.name); continue }
     pushReal(
       c.id || `call_${randomBytes(8).toString('hex')}`,
@@ -1632,7 +1636,7 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
             }
             parsedCalls.push({ id: slot.id, name: slot.name, args })
           }
-          const { real, searches, invalid, unmatched, unmatchedByCall } = await unwrapCalls(parsedCalls, context.tools)
+          const { real, searches, invalid, unmatched, unmatchedByCall } = await unwrapCalls(parsedCalls, context.tools, context.toolCompat)
 
           if (incompleteCalls > 0 || invalid > 0) {
             emitError('Trae v5 returned an incomplete tool call; it was not executed', 'V5_INCOMPLETE_TOOL_CALL')
