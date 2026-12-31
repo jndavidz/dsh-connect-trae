@@ -1258,6 +1258,11 @@ function translateV5Response(initial, context) {
                 const historyIds = [];
                 let historyConversationId = '';
                 let historyAgentRunId = '';
+                /** Upstream `session_id` (real captures: `metadata.session_id`; `history.session_id` kept as compatibility source), used by gateway billing cache backfill. */
+                let historySessionId = '';
+                const sessionIdOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : '');
+                /** Number of upstream `token_usage` frames aggregated into this round (for single-frame ledger matching). */
+                let usageFrameCount = 0;
                 /**
                  * Report the session state the gateway has to persist. Emitted right
                  * after the frames that carry it (`context_config`, `history`) and only
@@ -1274,18 +1279,46 @@ function translateV5Response(initial, context) {
                             history_id: historyIds.at(-1) ?? '',
                             conversation_id: historyConversationId,
                             agent_run_id: historyAgentRunId,
+                            ...historySessionId === '' ? {} : { session_id: historySessionId },
                         },
                         ...userMessageId === '' ? {} : { user_message_id: userMessageId },
                     });
                 };
                 let aggUsage;
+                const DETAIL_CACHE_KEYS = new Set(['cached_tokens', 'cache_write_tokens']);
+                /** Merge detail objects without letting a later explicit 0 erase an earlier nonzero cache counter. */
+                const mergeDetails = (prevRaw, nextRaw) => {
+                    const next = asRecord(nextRaw);
+                    if (next === undefined)
+                        return undefined;
+                    const merged = { ...(asRecord(prevRaw) ?? {}) };
+                    for (const [key, value] of Object.entries(next)) {
+                        if (DETAIL_CACHE_KEYS.has(key) && typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+                            if (value > 0)
+                                merged[key] = Math.max(Number(merged[key] ?? 0) || 0, value);
+                            else if (merged[key] === undefined)
+                                merged[key] = 0;
+                            continue;
+                        }
+                        merged[key] = value;
+                    }
+                    return merged;
+                };
                 const addUsage = (u) => {
+                    usageFrameCount += 1;
                     const source = asRecord(u['usage']) ?? u;
                     const target = aggUsage ?? {};
                     for (const key of ['cache_creation_input_tokens', 'cache_read_input_tokens', 'cached_tokens', 'prompt_cache_hit_tokens', 'prompt_cache_miss_tokens']) {
-                        const value = Number(source[key] ?? 0) || 0;
-                        if (value > 0)
-                            target[key] = Math.max(Number(target[key] ?? 0) || 0, value);
+                        // Keep explicit zero cache counters: v5 reports cache_read_input_tokens=0 when the
+                        // server omitted cache usage, and the gateway's ledger backfill / normalizeUsageCache
+                        // otherwise cannot distinguish "upstream said 0" from "field absent".
+                        const raw = source[key];
+                        if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0)
+                            continue;
+                        if (raw > 0)
+                            target[key] = Math.max(Number(target[key] ?? 0) || 0, raw);
+                        else if (target[key] === undefined)
+                            target[key] = 0;
                     }
                     for (const key of ['credits', 'credit', 'original_credits']) {
                         if (source[key] !== undefined)
@@ -1293,10 +1326,13 @@ function translateV5Response(initial, context) {
                     }
                     if (source['billable'] !== undefined)
                         target['billable'] = Boolean(source['billable']);
-                    for (const key of ['prompt_tokens_details', 'completion_tokens_details']) {
-                        const details = asRecord(source[key]);
+                    // Keep OpenAI-style nested detail objects intact: `input_tokens_details.cached_tokens`
+                    // is a recognized cache-hit alias (same field family as normalizeUsageCache), and
+                    // dropping it here would hide the counter from every downstream consumer.
+                    for (const key of ['prompt_tokens_details', 'completion_tokens_details', 'input_tokens_details', 'output_tokens_details']) {
+                        const details = mergeDetails(target[key], source[key]);
                         if (details !== undefined)
-                            target[key] = { ...(asRecord(target[key]) ?? {}), ...details };
+                            target[key] = details;
                     }
                     const prompt = Math.max(Number(target['prompt_tokens'] ?? 0) || 0, Number(source['prompt_tokens'] ?? source['input_tokens'] ?? 0) || 0);
                     const completion = (Number(target['completion_tokens'] ?? 0) || 0) + (Number(source['completion_tokens'] ?? source['output_tokens'] ?? 0) || 0);
@@ -1307,6 +1343,14 @@ function translateV5Response(initial, context) {
                         target['reasoning_tokens'] = reasoning;
                     target['total_tokens'] = prompt + completion;
                     aggUsage = target;
+                };
+                /** Emit aggregate usage plus (session rounds only) an internal frame-count marker for ledger matching. */
+                const emitAggUsage = () => {
+                    if (aggUsage === undefined)
+                        return;
+                    if (context.sessionEcho?.kind === 'session')
+                        emit('v5_usage_meta', { frames: usageFrameCount });
+                    emit('token_usage', aggUsage);
                 };
                 // A degraded round forked the conversation, so tell the gateway up front
                 // (before any frame) that its stored state is void for this round. It
@@ -1353,8 +1397,7 @@ function translateV5Response(initial, context) {
                         });
                     }
                     catch (error) {
-                        if (aggUsage !== undefined)
-                            emit('token_usage', aggUsage);
+                        emitAggUsage();
                         const message = error instanceof Error ? error.message : String(error);
                         context.log?.('v5 tool continuation failed', { kind, error: message });
                         emitError(`Trae v5 工具续轮失败（${label}）：${message}`, 'V5_STREAM_ERROR', { extra: { v5StreamError: true, continuationKind: kind } });
@@ -1366,8 +1409,7 @@ function translateV5Response(initial, context) {
                     if (!nextRes.ok) {
                         const text = (await nextRes.text().catch(() => '')).slice(0, 512);
                         const classified = classifyV5Failure(nextRes.status, text);
-                        if (aggUsage !== undefined)
-                            emit('token_usage', aggUsage);
+                        emitAggUsage();
                         context.log?.('v5 tool continuation failed', { kind, status: nextRes.status });
                         emitError(`Trae v5 工具续轮失败（${label}）：${text || `HTTP ${nextRes.status}`}`, classified?.status ?? nextRes.status, { extra: { v5ContinuationKind: classified?.kind ?? 'client', continuationKind: kind } });
                         await nextRes.body?.cancel().catch(() => { });
@@ -1441,6 +1483,9 @@ function translateV5Response(initial, context) {
                                 historyConversationId = String(history['conversation_id']);
                             if (history?.['agent_run_id'] !== undefined)
                                 historyAgentRunId = String(history['agent_run_id']);
+                            const historySid = sessionIdOf(history?.['session_id']);
+                            if (historySid !== '')
+                                historySessionId = historySid;
                             emitSession();
                         }
                         else if (ev === 'reasoning_delta') {
@@ -1470,6 +1515,13 @@ function translateV5Response(initial, context) {
                         else if (ev === 'metadata' || ev === 'timing_cost') {
                             // The SOLO bridge uses metadata.session_id for authoritative
                             // cache-usage backfill; timing_cost is diagnostic only.
+                            if (ev === 'metadata') {
+                                const metaSid = sessionIdOf(d['session_id']);
+                                if (metaSid !== '') {
+                                    historySessionId = metaSid;
+                                    emitSession();
+                                }
+                            }
                             emit(ev, d);
                         }
                         else if (ev === 'request_completion') {
@@ -1541,7 +1593,9 @@ function translateV5Response(initial, context) {
                                 historyIds.length = 0;
                                 historyConversationId = '';
                                 historyAgentRunId = '';
+                                historySessionId = '';
                                 aggUsage = undefined;
+                                usageFrameCount = 0;
                                 continue; // restart outer loop without consuming a discovery/recovery round
                             }
                             if (retried !== undefined)
@@ -1583,8 +1637,7 @@ function translateV5Response(initial, context) {
                             ? [...new Set(unmatched)].join(', ')
                             : parsedCalls.map(c => c.name).filter(Boolean).join(', ');
                         emit('output', { response: `[当前客户端不支持桌面工具 ${names || 'unknown'}，请改用已声明工具或直接以文字回复。]` });
-                        if (aggUsage !== undefined)
-                            emit('token_usage', aggUsage);
+                        emitAggUsage();
                         emit('done', { finish_reason: 'stop' });
                         closed = true;
                         controller.close();
@@ -1592,8 +1645,7 @@ function translateV5Response(initial, context) {
                     }
                     if (context.toolCompat && finishReason === 'tool_calls' && unmatched.length > 0 && parsedCalls.length > 0) {
                         if (recoveryRounds >= MAX_RECOVERY_ROUNDS) {
-                            if (aggUsage !== undefined)
-                                emit('token_usage', aggUsage);
+                            emitAggUsage();
                             emitError('Trae v5 工具错误恢复轮次超出上限', 'V5_TOOL_RECOVERY_EXHAUSTED');
                             closed = true;
                             controller.close();
@@ -1606,8 +1658,7 @@ function translateV5Response(initial, context) {
                         // with a real summary. The whole round is answered as not executed
                         // (atomic) so every recorded call still gets a matching result.
                         if (ctxId === '') {
-                            if (aggUsage !== undefined)
-                                emit('token_usage', aggUsage);
+                            emitAggUsage();
                             emitError('Trae v5 未返回用于续轮的 context_id', 'V5_NO_CONTEXT');
                             closed = true;
                             controller.close();
@@ -1678,16 +1729,14 @@ function translateV5Response(initial, context) {
                     }
                     if (finishReason === 'tool_calls' && searches.length > 0 && real.length === 0) {
                         if (discoveryRounds >= MAX_DISCOVERY_ROUNDS) {
-                            if (aggUsage !== undefined)
-                                emit('token_usage', aggUsage);
+                            emitAggUsage();
                             emitError('Trae v5 工具发现轮次超出上限', 'V5_TOOL_DISCOVERY_EXHAUSTED');
                             closed = true;
                             controller.close();
                             return;
                         }
                         if (ctxId === '') {
-                            if (aggUsage !== undefined)
-                                emit('token_usage', aggUsage);
+                            emitAggUsage();
                             emitError('Trae v5 未返回用于续轮的 context_id', 'V5_NO_CONTEXT');
                             closed = true;
                             controller.close();
@@ -1717,13 +1766,11 @@ function translateV5Response(initial, context) {
                     }
                     if (real.length > 0 && !HARD_FINISH_REASONS.has(finishReason)) {
                         emit('output', { tool_calls: real });
-                        if (aggUsage !== undefined)
-                            emit('token_usage', aggUsage);
+                        emitAggUsage();
                         emit('done', { finish_reason: 'tool_calls' });
                     }
                     else {
-                        if (aggUsage !== undefined)
-                            emit('token_usage', aggUsage);
+                        emitAggUsage();
                         emit('done', { finish_reason: finishReason || 'stop' });
                     }
                     closed = true;

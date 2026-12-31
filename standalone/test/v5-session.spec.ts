@@ -1040,6 +1040,90 @@ describe('v5_session state reported to the gateway', () => {
     ])
   })
 
+  it('carries history.session_id in the v5_session echo (billing cache backfill key)', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([sse([
+      ['context_config', { context_id: 'ctx_demo_1' }],
+      ['history', { history: { history_id: 'hist_b', conversation_id: 'conv_srv', agent_run_id: 'arun_srv', session_id: 'sess_srv_1' } }],
+      ...ANSWER_FRAMES,
+    ])], calls), desktopSession())
+    expect(sessionEvents(text).at(-1)).toEqual({
+      context_id: 'ctx_demo_1',
+      history: { history_id: 'hist_b', conversation_id: 'conv_srv', agent_run_id: 'arun_srv', session_id: 'sess_srv_1' },
+      user_message_id: 'umsg_demo_1',
+    })
+  })
+
+  it('reads the real capture shape: metadata.session_id without history.session_id, and marks single usage frame', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([sse([
+      ['metadata', { model: '', session_id: 'sess_meta_1', prompt_cache_pool_record: null }],
+      ['context_config', { context_id: 'ctx_demo_1' }],
+      ['history', { history: { history_id: 'hist_b', conversation_id: 'conv_srv', agent_run_id: 'arun_srv' } }],
+      ['output_text_delta', { delta: 'pong' }],
+      ['token_usage', { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }],
+      ['request_completion', { status: 'completed', finish_reason: 'stop' }],
+    ])], calls), desktopSession())
+    expect(sessionEvents(text).at(-1)).toMatchObject({
+      context_id: 'ctx_demo_1',
+      history: { history_id: 'hist_b', conversation_id: 'conv_srv', agent_run_id: 'arun_srv', session_id: 'sess_meta_1' },
+    })
+    const meta = text.split('\n\n')
+      .filter(chunk => chunk.startsWith('event: v5_usage_meta'))
+      .map(chunk => JSON.parse(chunk.slice(chunk.indexOf('data: ') + 6)) as { frames: number })
+    expect(meta).toEqual([{ frames: 1 }])
+  })
+
+  it('backfills session_id when metadata arrives after history', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([sse([
+      ['context_config', { context_id: 'ctx_demo_1' }],
+      ['history', { history: { history_id: 'hist_b', conversation_id: 'conv_srv', agent_run_id: 'arun_srv' } }],
+      ['metadata', { model: '', session_id: 'sess_late_1', prompt_cache_pool_record: null }],
+      ['output_text_delta', { delta: 'pong' }],
+      ['token_usage', { prompt_tokens: 10, completion_tokens: 1, cache_read_input_tokens: 0 }],
+      ['request_completion', { status: 'completed', finish_reason: 'stop' }],
+    ])], calls), desktopSession())
+    expect(sessionEvents(text).at(-1)).toMatchObject({
+      context_id: 'ctx_demo_1',
+      history: { history_id: 'hist_b', conversation_id: 'conv_srv', agent_run_id: 'arun_srv', session_id: 'sess_late_1' },
+    })
+  })
+
+  it('keeps metadata.session_id over a later null/empty history.session_id and merges cache details without zero-overwrite', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([sse([
+      ['metadata', { model: '', session_id: 'sess_meta_2', prompt_cache_pool_record: null }],
+      ['context_config', { context_id: 'ctx_demo_1' }],
+      ['history', { history: { history_id: 'hist_b', conversation_id: 'conv_srv', agent_run_id: 'arun_srv', session_id: null } }],
+      ['history', { history: { history_id: 'hist_c', conversation_id: 'conv_srv', agent_run_id: 'arun_srv', session_id: '' } }],
+      ['token_usage', { prompt_tokens: 100, completion_tokens: 5, cache_read_input_tokens: 0, prompt_tokens_details: { cached_tokens: 4096 } }],
+      ['token_usage', { prompt_tokens: 100, completion_tokens: 5, cache_read_input_tokens: 0, prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 12 } }],
+      ...ANSWER_FRAMES,
+    ])], calls), desktopSession())
+    expect(sessionEvents(text).at(-1)).toMatchObject({
+      history: { history_id: 'hist_c', session_id: 'sess_meta_2' },
+    })
+    const usages = text.split('\n\n')
+      .filter(chunk => chunk.startsWith('event: token_usage'))
+      .map(chunk => JSON.parse(chunk.slice(chunk.indexOf('data: ') + 6)) as Record<string, unknown>)
+    expect(usages).toHaveLength(1)
+    expect(usages[0]['prompt_tokens_details']).toEqual({ cached_tokens: 4096, cache_write_tokens: 12 })
+    expect(usages[0]['session_id']).toBeUndefined()
+
+    const zeroFirst = await runChat(clientReturning([sse([
+      ['metadata', { model: '', session_id: 'sess_meta_3' }],
+      ['context_config', { context_id: 'ctx_demo_1' }],
+      ['token_usage', { prompt_tokens: 10, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 0 } }],
+      ['token_usage', { prompt_tokens: 10, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 256 } }],
+      ...ANSWER_FRAMES,
+    ])], []), desktopSession())
+    const zeroFirstUsages = zeroFirst.split('\n\n')
+      .filter(chunk => chunk.startsWith('event: token_usage'))
+      .map(chunk => JSON.parse(chunk.slice(chunk.indexOf('data: ') + 6)) as Record<string, unknown>)
+    expect((zeroFirstUsages[0]?.['prompt_tokens_details'] as Record<string, unknown>)['cached_tokens']).toBe(256)
+  })
+
   it('leaves the legacy SSE stream byte-identical when v5_session is absent', async () => {
     const text = await runChat(clientReturning([sse(ANSWER_FRAMES)], []))
     expect(text).toBe('event: output\ndata: {"response":"pong"}\n\nevent: done\ndata: {"finish_reason":"stop"}\n\n')
@@ -1093,6 +1177,56 @@ describe('v5_session state reported to the gateway', () => {
     const sent = unsealed(calls.at(-1)!)
     expect(sent['turn']['conversation_id']).not.toBe('conv_demo_1')
     expect(sent['history_id_list']).toEqual([])
+  })
+})
+
+describe('token_usage alias forwarding', () => {
+  it('preserves explicit zero cache counters so the gateway can trigger ledger backfill', async () => {
+    const text = await runChat(clientReturning([sse([
+      ['token_usage', {
+        prompt_tokens: 8192,
+        completion_tokens: 5,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+      }],
+      ...ANSWER_FRAMES,
+    ])], []), desktopSession())
+    const usageChunk = text.split('\n\n').find(chunk => chunk.startsWith('event: token_usage'))
+    expect(usageChunk).toBeDefined()
+    const usage = JSON.parse(String(usageChunk).slice(String(usageChunk).indexOf('data: ') + 6)) as Record<string, any>
+    expect(usage['cache_read_input_tokens']).toBe(0)
+    expect(usage['cache_creation_input_tokens']).toBe(0)
+    expect(usage['prompt_tokens']).toBe(8192)
+    expect(usage['completion_tokens']).toBe(5)
+  })
+
+  it('keeps a positive cache counter when another token_usage frame reports zero', async () => {
+    const text = await runChat(clientReturning([sse([
+      ['token_usage', { prompt_tokens: 8192, completion_tokens: 5, cache_read_input_tokens: 4096 }],
+      ['token_usage', { prompt_tokens: 8192, completion_tokens: 5, cache_read_input_tokens: 0 }],
+      ...ANSWER_FRAMES,
+    ])], []), desktopSession())
+    const usageChunk = text.split('\n\n').find(chunk => chunk.startsWith('event: token_usage'))
+    expect(usageChunk).toBeDefined()
+    const usage = JSON.parse(String(usageChunk).slice(String(usageChunk).indexOf('data: ') + 6)) as Record<string, any>
+    expect(usage['cache_read_input_tokens']).toBe(4096)
+  })
+
+  it('keeps input_tokens_details cache counters in the aggregated token_usage frame', async () => {
+    const text = await runChat(clientReturning([sse([
+      ['token_usage', {
+        prompt_tokens: 100,
+        completion_tokens: 5,
+        input_tokens_details: { cached_tokens: 30, cache_write_tokens: 12 },
+      }],
+      ...ANSWER_FRAMES,
+    ])], []), desktopSession())
+    const usageChunk = text.split('\n\n').find(chunk => chunk.startsWith('event: token_usage'))
+    expect(usageChunk).toBeDefined()
+    const usage = JSON.parse(String(usageChunk).slice(String(usageChunk).indexOf('data: ') + 6)) as Record<string, any>
+    expect(usage['prompt_tokens']).toBe(100)
+    expect(usage['completion_tokens']).toBe(5)
+    expect(usage['input_tokens_details']).toEqual({ cached_tokens: 30, cache_write_tokens: 12 })
   })
 })
 

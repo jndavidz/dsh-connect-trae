@@ -213,5 +213,8 @@ export function createTraeTransport(options) {
         credential: () => ({ ...credential }),
         identity: () => ({ ...identity }),
         accountId: () => traeAccountId(credential),
+        sessionUsage(sessionId, signal) {
+            return client.sessionUsage(sessionId, signal);
+        },
     };
 }

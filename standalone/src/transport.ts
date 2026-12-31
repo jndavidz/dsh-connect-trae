@@ -23,7 +23,7 @@ import type { TraeDeviceKeyPair, TraeIdentity } from '../../src/identity.ts'
 import type { TraeEdition } from '../../src/paths.ts'
 import { refreshTraeCredential, type TraeRefreshDevice } from '../../src/refresh.ts'
 import { TraeSoloUpstreamClient, type TraeChatRoute, type TraeSoloModel } from '../../src/solo.ts'
-import type { TraeChatResult } from '../../src/upstream.ts'
+import type { TraeChatResult, TraeSessionUsage } from '../../src/upstream.ts'
 import { regionOfCredential } from '../../src/region.ts'
 
 /**
@@ -146,6 +146,13 @@ export interface TraeTransport {
   identity(): TraeIdentity
   /** Stable 24-hex account id (upstream `traeAccountId`). */
   accountId(): string
+  /**
+   * Read-only billing record lookup for one completed request's cache counters
+   * (`POST /api/v1/commercial/get_session_usage`). Fails open: any transport,
+   * timeout, malformed or unknown record returns `undefined` so callers can keep
+   * the SSE usage untouched. Never consumed as a chat request / quota.
+   */
+  sessionUsage(sessionId: string, signal?: AbortSignal): Promise<TraeSessionUsage | undefined>
   readonly zone: string
   readonly edition: TraeEdition
   readonly region: 'cn' | 'ai'
@@ -337,5 +344,8 @@ export function createTraeTransport(options: TraeTransportOptions): TraeTranspor
     credential: () => ({ ...credential }),
     identity: () => ({ ...identity }),
     accountId: () => traeAccountId(credential),
+    sessionUsage(sessionId, signal) {
+      return client.sessionUsage(sessionId, signal)
+    },
   }
 }

@@ -22,6 +22,7 @@ const transport = createTraeTransport({
 await transport.chatStream(openaiRequestBody, signal) // -> TraeChatResult（见下）
 await transport.catalog(signal)                       // -> TraeSoloModel[]（实时 get_detail_param）
 await transport.refreshToken(signal)                  // -> TraeRefreshOutcome（DeviceProof 续期）
+await transport.sessionUsage(sessionId, signal)       // -> TraeSessionUsage | undefined（只读计费账本查询，失败开放）
 ```
 
 ### `chatStream(openaiRequestBody, signal, functionName?)`
@@ -39,6 +40,10 @@ await transport.refreshToken(signal)                  // -> TraeRefreshOutcome�
 
 实时调用 `POST /api/ide/v1/get_detail_param`（复用上游 `TraeSoloUpstreamClient.fetchModels` 解析：`id`、`name`、`contextWindow`、`maxTokens`、`reasoning`、`creditMultiplier`、`function`、`usage`、`configSource` 等）。CN 默认目录函数为 `['solo_agent_remote']`（与桌面 3.4.46 模型选择器 / 既有网关一致）；可传 `catalogFunctions: ['solo_agent']` 等覆盖。
 
+### `sessionUsage(sessionId, signal?)`
+
+只读查询单轮请求的计费账本：`POST /api/v1/commercial/get_session_usage`，body `{"session_id": sessionId}`（复用 `TraeSoloUpstreamClient.sessionUsage` + CN 桌面请求头，不消耗额度、不是聊天请求）。成功返回 `{ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens? }`（取自 `extra_info.input_token/output_token/cache_read_token/cache_write_token`，要求回包 `session_id` 完全一致）；非 2xx、超时/中断、畸形回包或 `session_id` 不一致一律返回 `undefined`（失败开放）。`session_id` 的真实抓包来源是 v5 SSE `metadata` 帧顶层 `session_id`（`history.session_id` 保留为兼容来源，只接受非空字符串）；由协议核心在出向 `v5_session` 事件里原样回传（`emitSession`），并在会话轮结束前发内部事件 `v5_usage_meta {frames}` 供网关判断是否单帧 usage（仅单帧才核对账本）。
+
 ### `refreshToken(signal?)`
 
 复用上游 `refreshTraeCredential`：有设备密钥对（`fingerprint.deviceKeyPair` 或 `token.deviceKeyPair`）时走 `/trae/api/v3/oauth/ExchangeToken` + ECDSA P-256 `DeviceProof`；否则退回旧 `ExchangeToken` 契约。成功后同步更新内存凭据，后续 `chatStream` 立即使用新 token。未内置 `refreshToken` 时抛错 `Trae refresh token is missing`。
@@ -54,7 +59,7 @@ await transport.refreshToken(signal)                  // -> TraeRefreshOutcome�
 5. **新增 `standalone/` 独立包**（DSH-free，零运行时依赖，纯 ESM，Node >= 20）：
    - `standalone/src/transport.ts`：`createTraeTransport({ token, fingerprint, zone })` 契约实现；
    - `standalone/src/index.ts`：契约 + 协议核心全部公开导出（v5/v3 密封函数、headers、catalog、refresh、SSE、decrypt、schema 归一化等）；
-   - `standalone/test/transport.spec.ts`：8 个离线契约测试（全部 mock fetch，不发真实推理）；
+   - `standalone/test/transport.spec.ts`：10 个离线契约测试（全部 mock fetch，不发真实推理；含 `sessionUsage` 只读账本查询与失败开放）；
    - `standalone/tsconfig.json`（`target ES2022`、`module NodeNext`、`rewriteRelativeImportExtensions` 编译到 `standalone/dist/`）；
    - `standalone/dist/`：已提交的编译产物（`main: dist/standalone/src/index.js`），可直接 `node` 导入；
    - `standalone/LICENSE`、`standalone/THIRD_PARTY_NOTICES.md`：归属副本。
@@ -70,7 +75,7 @@ cd standalone && bun install            # 或 npm install
 npm run typecheck                      # tsc -p tsconfig.json --noEmit
 npm run build                          # tsc -p tsconfig.json
 
-# 3) standalone 契约测试（8 passed）
+# 3) standalone 契约测试（10 passed）
 npm test
 
 # 4) 上游相关单测（需临时把 devDependencies 暴露到仓库根）
@@ -85,7 +90,7 @@ rm node_modules
 已验证结果（2026-12-30，本机 Node v22.23.2）：
 
 - `standalone` 类型检查/编译：通过。
-- standalone 契约测试：**8 passed**。
+- standalone 契约测试：**10 passed**。
 - 上游单测：**9 个核心 spec 233 passed**（agent-v5 38、agent-v3 39、catalog 66、solo 32、identity 22、refresh 11、protocol 11、decrypt 8、sse 6 —— 覆盖 v5/v3 协议、工具调用、4011/4026 重试与回退）；追加 `solo-bridge` 45、`model-probe` 23、`pool-4011-heal` 4，共 **72 passed**。合计 **305 passed，0 failed**。
 - 依赖 DSH 宿主包的 `account-pool*.spec.ts` 不在独立核心范围内（需 `@deepseek-ai/dsh-*`）。
 

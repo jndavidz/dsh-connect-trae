@@ -2,7 +2,7 @@ import type { TraeCredential, TraeRefreshOutcome } from '../../src/credential.ts
 import type { TraeDeviceKeyPair, TraeIdentity } from '../../src/identity.ts';
 import type { TraeEdition } from '../../src/paths.ts';
 import { type TraeChatRoute, type TraeSoloModel } from '../../src/solo.ts';
-import type { TraeChatResult } from '../../src/upstream.ts';
+import type { TraeChatResult, TraeSessionUsage } from '../../src/upstream.ts';
 /**
  * Desktop fingerprint / device identity, as produced by the PC sync script
  * (`fingerprint.json`). Only `machineId` + `deviceId` (or `devDeviceId`) are
@@ -115,6 +115,13 @@ export interface TraeTransport {
     identity(): TraeIdentity;
     /** Stable 24-hex account id (upstream `traeAccountId`). */
     accountId(): string;
+    /**
+     * Read-only billing record lookup for one completed request's cache counters
+     * (`POST /api/v1/commercial/get_session_usage`). Fails open: any transport,
+     * timeout, malformed or unknown record returns `undefined` so callers can keep
+     * the SSE usage untouched. Never consumed as a chat request / quota.
+     */
+    sessionUsage(sessionId: string, signal?: AbortSignal): Promise<TraeSessionUsage | undefined>;
     readonly zone: string;
     readonly edition: TraeEdition;
     readonly region: 'cn' | 'ai';

@@ -322,3 +322,36 @@ describe('createTraeTransport contract', () => {
     expect(chatAuth).toBe('Cloud-IDE-JWT renewed-access-demo')
   })
 })
+
+describe('sessionUsage lookup (read-only billing record)', () => {
+  it('posts session_id to get_session_usage and parses extra_info cache counters', async () => {
+    const calls: Array<{ url: string, method: string, body: string }> = []
+    const fetchImpl = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      calls.push({ url, method: String(init?.method || 'GET'), body: String(init?.body ?? '') })
+      return new Response(JSON.stringify({
+        user_usage_group_by_session: {
+          session_id: 'sess_demo_1',
+          extra_info: { input_token: 8192, output_token: 5, cache_read_token: 4096, cache_write_token: 12 },
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+    const transport = createTraeTransport({ token, fingerprint, zone: 'home', fetchImpl })
+    const record = await transport.sessionUsage('sess_demo_1')
+    expect(record).toEqual({ inputTokens: 8192, outputTokens: 5, cacheReadTokens: 4096, cacheWriteTokens: 12 })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.url).toBe('https://trae-api-cn.mchost.guru/api/v1/commercial/get_session_usage')
+    expect(calls[0]!.method).toBe('POST')
+    expect(JSON.parse(calls[0]!.body)).toEqual({ session_id: 'sess_demo_1' })
+  })
+
+  it('fails open on non-OK, malformed or mismatched records', async () => {
+    const fetchImpl = (async () => new Response(JSON.stringify({
+      user_usage_group_by_session: { session_id: 'other_session', extra_info: { input_token: 100, output_token: 5, cache_read_token: 1 } },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })) as typeof fetch
+    const transport = createTraeTransport({ token, fingerprint, zone: 'home', fetchImpl })
+    expect(await transport.sessionUsage('sess_demo_1')).toBeUndefined()
+    expect(await transport.sessionUsage('')).toBeUndefined()
+  })
+})
+
