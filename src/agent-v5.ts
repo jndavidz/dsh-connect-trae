@@ -32,6 +32,7 @@ import { REGION_GATEWAYS } from './region.ts'
 import { regionOfCredential } from './region.ts'
 import type { TraeChatResult, TraeUpstreamErrorKind } from './upstream.ts'
 import { TRAE_AGENT_V5_TEMPLATE } from './agent-v5-template.ts'
+import { buildExecToolsContent, normalizeExecEnvelopeVariant, type ExecEnvelopeVariant } from './exec-envelope.ts'
 import { normalizeTraeToolSchema } from './raw-chat.ts'
 import {
   AgentV3ImageError,
@@ -53,6 +54,7 @@ const PROGRESS_EVENTS = new Set([
   'output_text_delta', 'reasoning_delta', 'tool_call_delta', 'request_completion', 'error', 'token_usage',
 ])
 const MAX_DISCOVERY_ROUNDS = 10
+const MAX_RECOVERY_ROUNDS = 2
 const TOOL_DISCOVERY = new Set(['ToolSearch', 'DeferExecuteTool'])
 const HARD_FINISH_REASONS = new Set(['length', 'content_filter', 'network_error'])
 
@@ -771,8 +773,14 @@ function buildAgentV5BodyWithBudgetScale(
   identity: TraeIdentity,
   imageIds: readonly string[],
   scale = 1,
+  toolCompat = resolveToolCompat(undefined),
 ): V5BuiltBody {
-  return buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, scale)
+  return buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, scale, toolCompat)
+}
+
+/** 桌面工具兼容开关：显式值优先；缺省读 `TRAE_DESKTOP_TOOL_COMPAT`（仅 `off` 关闭，默认开）。 */
+function resolveToolCompat(explicit: boolean | undefined): boolean {
+  return explicit ?? (String(process.env['TRAE_DESKTOP_TOOL_COMPAT'] ?? '').trim().toLowerCase() !== 'off')
 }
 
 export function buildAgentV5Body(
@@ -781,8 +789,11 @@ export function buildAgentV5Body(
   credential: TraeCredential,
   identity: TraeIdentity,
   imageIds: readonly string[],
+  opts: { toolCompat?: boolean; execEnvelope?: string } = {},
 ): Record<string, unknown> {
-  return buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, 1).body
+  // `execEnvelope` 只影响流内恢复续轮的信封形状，不改变首轮请求体；接收以保持接口对称。
+  void opts.execEnvelope
+  return buildAgentV5BodyScaled(payload, model, credential, identity, imageIds, 1, resolveToolCompat(opts.toolCompat)).body
 }
 
 function buildAgentV5BodyScaled(
@@ -792,6 +803,7 @@ function buildAgentV5BodyScaled(
   identity: TraeIdentity,
   imageIds: readonly string[],
   scale: number,
+  toolCompat: boolean,
 ): V5BuiltBody {
   void credential
   const rawMessages = Array.isArray(payload['messages']) ? payload['messages'] : []
@@ -865,8 +877,12 @@ function buildAgentV5BodyScaled(
   rc['variables'] = JSON.stringify(variables)
 
   const cap = t['run_context']['capabilities']
+  // 只有 bridge 桌面会话（且 toolCompat 开启）才把能力表收敛到"真能执行"的工具；
+  // legacy DSH body 与 toolCompat=off 保持旧行为（全量 DESKTOP 表 + 客户端工具）。
+  cap['available_tool_list'] = plan.mode === 'none' || !toolCompat
+    ? [...DESKTOP_346_TOOL_LIST, ...tools.keys()]
+    : bridgeAdvertisedTools(tools)
   if (tools.size > 0) {
-    cap['available_tool_list'] = [...DESKTOP_346_TOOL_LIST, ...tools.keys()]
     cap['mcp_tool_names'] = { client: [...tools.keys()] }
     cap['mcp_tools'] = [{
       server_name: 'client',
@@ -878,7 +894,6 @@ function buildAgentV5BodyScaled(
       })),
     }]
   } else {
-    cap['available_tool_list'] = [...DESKTOP_346_TOOL_LIST]
     cap['mcp_tool_names'] = {}
     cap['mcp_tools'] = []
   }
@@ -1086,6 +1101,11 @@ function adaptQuestionArgs(args: Record<string, unknown>, sourceName: string, ta
   }
   return { questions }
 }
+interface ResolvedDesktopCall {
+  declared: V5Tool
+  args: Record<string, unknown>
+}
+
 const DESKTOP_TO_CLIENT_ALIAS: Readonly<Record<string, readonly string[]>> = {
   'exec_tools': ['bash', 'Shell', 'exec', 'exec_command', 'Bash'],
   'exec_command': ['bash', 'Shell', 'exec', 'Bash'],
@@ -1103,7 +1123,10 @@ const DESKTOP_TO_CLIENT_ALIAS: Readonly<Record<string, readonly string[]>> = {
   'LS': ['glob', 'Glob'],
   'Grep': ['grep', 'Grep'],
   'AskUserQuestion': ['question', 'ask_user_question', 'codeg-mcp_ask_user_question'],
+  // 名字/参数别名（只有客户端真的声明了这类工具时才解析得到；绝不合成 shell 命令）。
+  'DeleteFile': ['delete_file', 'deleteFile', 'remove_file'],
 }
+
 function resolveDeclaredOrAlias(tools: Map<string, V5Tool>, raw: string): V5Tool | undefined {
   const direct = resolveDeclared(tools, raw) ?? resolveDeclared(tools, raw.replace(/^client_/, ''))
   if (direct !== undefined) return direct
@@ -1112,6 +1135,43 @@ function resolveDeclaredOrAlias(tools: Map<string, V5Tool>, raw: string): V5Tool
     if (hit !== undefined) return hit
   }
   return undefined
+}
+
+/** 桌面工具可执行判定：广告（bridgeAdvertisedTools）与派发（resolveDesktopCall）共用同一处，
+ *  保证"广告出来的工具一定能派发"。`exec_tools`/`DeferExecuteTool` 只在客户端声明了工具时可用。 */
+function desktopToolExecutable(name: string, tools: Map<string, V5Tool>): boolean {
+  if (name === 'exec_tools' || name === 'DeferExecuteTool') return tools.size > 0
+  const declared = resolveDeclaredOrAlias(tools, name)
+  return declared !== undefined && !TOOL_DISCOVERY.has(declared.name)
+}
+
+/** Resolve a desktop tool to a declared client tool plus client-schema args.
+ *  Covers name aliases (DESKTOP_TO_CLIENT_ALIAS) and parameter aliases only.
+ *  可执行判定复用 `desktopToolExecutable`，与能力广告同一处，保证"广告的必可派发"。 */
+function resolveDesktopCall(tools: Map<string, V5Tool>, rawName: string, rawArgs: Record<string, unknown>): ResolvedDesktopCall | undefined {
+  if (!desktopToolExecutable(rawName, tools)) return undefined
+  const declared = resolveDeclaredOrAlias(tools, rawName)
+  if (declared === undefined) return undefined
+  return { declared, args: adaptQuestionArgs(adaptToolArgs(declared, rawArgs), rawName, declared.name) }
+}
+
+/** Capability advertisement for bridge sessions: every name must be executable
+ *  by this client (same predicate as dispatch). The captured desktop client list
+ *  is kept for the legacy DSH body, but unseen desktop tools must not be offered
+ *  to the model. */
+function bridgeAdvertisedTools(tools: Map<string, V5Tool>): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const add = (name: string): void => {
+    if (name === '' || seen.has(name)) return
+    seen.add(name)
+    out.push(name)
+  }
+  for (const name of DESKTOP_346_TOOL_LIST) {
+    if (desktopToolExecutable(name, tools)) add(name)
+  }
+  for (const name of tools.keys()) add(name)
+  return out
 }
 
 /** One call as delivered to the client, after desktop wrappers are unwrapped. */
@@ -1138,6 +1198,8 @@ interface UnwrappedCalls {
   searches: ParsedCall[]
   invalid: number
   unmatched: string[]
+  /** 每个顶层解析调用 → 其中不可用的目标桌面工具名（供 exec_tools 结果信封逐项回填）。 */
+  unmatchedByCall: Map<ParsedCall, string[]>
 }
 
 async function unwrapCalls(
@@ -1147,7 +1209,14 @@ async function unwrapCalls(
   const realCalls: WireCall[] = []
   const searches: ParsedCall[] = []
   const unmatched: string[] = []
+  const unmatchedByCall = new Map<ParsedCall, string[]>()
   let invalid = 0
+  const markUnmatched = (call: ParsedCall, name: string): void => {
+    unmatched.push(name)
+    const list = unmatchedByCall.get(call)
+    if (list === undefined) unmatchedByCall.set(call, [name])
+    else if (!list.includes(name)) list.push(name)
+  }
   /** Single construction point for a wire call: id, client name, args, upstream name. */
   const pushReal = (id: string, name: string, args: string, upstreamName: string): void => {
     realCalls.push({
@@ -1177,22 +1246,18 @@ async function unwrapCalls(
           )
           continue
         }
-        unmatched.push('exec_tools'); continue
+        markUnmatched(c, 'exec_tools'); continue
       }
-      let matched = 0
       for (const sub of subs) {
-        const declared = resolveDeclaredOrAlias(tools, sub.name)
-        if (declared === undefined) { unmatched.push(sub.name); continue }
-      if (TOOL_DISCOVERY.has(declared.name)) continue
+        const resolved = resolveDesktopCall(tools, sub.name, sub.args)
+        if (resolved === undefined) { markUnmatched(c, sub.name); continue }
         pushReal(
           c.id || `call_${randomBytes(8).toString('hex')}`,
-          declared.name,
-          JSON.stringify(adaptQuestionArgs(adaptToolArgs(declared, sub.args), sub.name, declared.name)),
+          resolved.declared.name,
+          JSON.stringify(resolved.args),
           c.name,
         )
-        matched += 1
       }
-      if (matched === 0) unmatched.push(...subs.map(x => x.name))
       continue
     }
     if (c.name === 'DeferExecuteTool') {
@@ -1202,30 +1267,27 @@ async function unwrapCalls(
         try { params = JSON.parse(params) as unknown } catch { invalid += 1; continue }
       }
       if (params === null || typeof params !== 'object' || Array.isArray(params)) { invalid += 1; continue }
-      const declared = resolveDeclaredOrAlias(tools, tn)
-      if (declared === undefined) { unmatched.push(c.name); continue }
-    if (TOOL_DISCOVERY.has(declared.name)) continue
-      const resolvedArgs = params !== null && typeof params === 'object' && !Array.isArray(params)
-        ? params as Record<string, unknown>
-        : {}
+      const resolvedArgs = params as Record<string, unknown>
+      const resolved = resolveDesktopCall(tools, tn, resolvedArgs)
+      if (resolved === undefined) { markUnmatched(c, tn || c.name); continue }
       pushReal(
         c.id || `call_${randomBytes(8).toString('hex')}`,
-        declared.name,
-        JSON.stringify(adaptToolArgs(declared, resolvedArgs)),
+        resolved.declared.name,
+        JSON.stringify(resolved.args),
         c.name,
       )
       continue
     }
-    const declared = resolveDeclaredOrAlias(tools, c.name)
-    if (declared === undefined || TOOL_DISCOVERY.has(declared.name)) continue
+    const resolved = resolveDesktopCall(tools, c.name, c.args)
+    if (resolved === undefined) { markUnmatched(c, c.name); continue }
     pushReal(
       c.id || `call_${randomBytes(8).toString('hex')}`,
-      declared.name,
-      JSON.stringify(adaptQuestionArgs(adaptToolArgs(declared, c.args), c.name, declared.name)),
+      resolved.declared.name,
+      JSON.stringify(resolved.args),
       c.name,
     )
   }
-  return { real: realCalls, searches, invalid, unmatched }
+  return { real: realCalls, searches, invalid, unmatched, unmatchedByCall }
 }
 
 function classifyV5Failure(status: number, body: string): { status: number, kind: TraeUpstreamErrorKind } | undefined {
@@ -1262,6 +1324,10 @@ interface V5StreamContext {
   signal: AbortSignal | undefined
   fetchImpl: typeof fetch
   log?: ((message: string, detail?: unknown) => void) | undefined
+  /** `exec_tools` 恢复续轮的结果信封变体（`normalizeExecEnvelopeVariant` 归一后）。 */
+  execEnvelopeVariant: ExecEnvelopeVariant
+  /** 桌面工具兼容开关；`false` 时回到旧行为（全量能力表 + 拒绝文案）。 */
+  toolCompat: boolean
   modelLabel: string
   retrySmallerBudget?: (() => Promise<{ response: Response, built: V5BuiltBody } | undefined>) | undefined
   /**
@@ -1360,7 +1426,64 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
         // carries no ids on purpose: there is no state worth merging.
         if (context.sessionEcho?.kind === 'degraded') emit('v5_session', { degraded: context.sessionEcho.reason })
 
-        for (let round = 0; round < MAX_DISCOVERY_ROUNDS; round += 1) {
+        let discoveryRounds = 0
+        let recoveryRounds = 0
+        /** Send one internal v5 tool-result continuation for the current session.
+         *  Both ToolSearch discovery and unsupported-tool recovery use this single
+         *  path so the server always sees matched ids, names and exec_review_modes. */
+        const continueWithToolResults = async (toolResults: V5ToolResultItem[], kind: 'discovery' | 'recovery'): Promise<Response | undefined> => {
+          if (ctxId === '') return undefined
+          const label = kind === 'discovery' ? '工具发现' : '不支持工具恢复'
+          context.log?.('v5 tool continuation', {
+            kind,
+            round: kind === 'discovery' ? discoveryRounds : recoveryRounds,
+            results: toolResults.length,
+            tools: toolResults.map(item => item.name),
+          })
+          const payload = buildAgentV5ToolResultBody(context.baseTurn, {
+            contextId: ctxId,
+            historyIdList: [...historyIds],
+            turn: {
+              ...turnIdsOf(context.baseTurn),
+              ...historyConversationId === '' ? {} : { conversation_id: historyConversationId },
+              ...historyAgentRunId === '' ? {} : { agent_run_id: historyAgentRunId },
+            },
+          }, toolResults)
+          const sealed = sealAgentV5Body(JSON.stringify(payload))
+          const headers = buildAgentV5Headers(context.credential, context.identity, sealed, context.url)
+          if (closed || context.signal?.aborted === true) return undefined
+          requestAbort = new AbortController()
+          const headerTimer = setTimeout(() => requestAbort?.abort(new Error('v5-continuation-timeout')), 180_000)
+          let nextRes: Response
+          try {
+            nextRes = await context.fetchImpl(context.url, {
+              method: 'POST',
+              headers,
+              body: sealed.body,
+              signal: requestAbort.signal,
+            })
+          } catch (error) {
+            if (aggUsage !== undefined) emit('token_usage', aggUsage)
+            const message = error instanceof Error ? error.message : String(error)
+            context.log?.('v5 tool continuation failed', { kind, error: message })
+            emitError(`Trae v5 工具续轮失败（${label}）：${message}`, 'V5_STREAM_ERROR', { extra: { v5StreamError: true, continuationKind: kind } })
+            return undefined
+          } finally {
+            clearTimeout(headerTimer)
+          }
+          if (!nextRes.ok) {
+            const text = (await nextRes.text().catch(() => '')).slice(0, 512)
+            const classified = classifyV5Failure(nextRes.status, text)
+            if (aggUsage !== undefined) emit('token_usage', aggUsage)
+            context.log?.('v5 tool continuation failed', { kind, status: nextRes.status })
+            emitError(`Trae v5 工具续轮失败（${label}）：${text || `HTTP ${nextRes.status}`}`, classified?.status ?? nextRes.status, { extra: { v5ContinuationKind: classified?.kind ?? 'client', continuationKind: kind } })
+            await nextRes.body?.cancel().catch(() => {})
+            return undefined
+          }
+          return nextRes
+        }
+
+        for (;;) {
           if (closed) return
           const reader = resp.body?.getReader()
           activeReader = reader
@@ -1482,8 +1605,7 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
                 historyConversationId = ''
                 historyAgentRunId = ''
                 aggUsage = undefined
-                round = -1 // restart outer loop without consuming a discovery round
-                continue
+                continue // restart outer loop without consuming a discovery/recovery round
               }
               if (retried !== undefined) await retried.response.body?.cancel().catch(() => {})
             }
@@ -1510,7 +1632,7 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
             }
             parsedCalls.push({ id: slot.id, name: slot.name, args })
           }
-          const { real, searches, invalid, unmatched } = await unwrapCalls(parsedCalls, context.tools)
+          const { real, searches, invalid, unmatched, unmatchedByCall } = await unwrapCalls(parsedCalls, context.tools)
 
           if (incompleteCalls > 0 || invalid > 0) {
             emitError('Trae v5 returned an incomplete tool call; it was not executed', 'V5_INCOMPLETE_TOOL_CALL')
@@ -1518,16 +1640,90 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
             controller.close()
             return
           }
-          if (finishReason === 'tool_calls' && parsedCalls.length > 0 && real.length === 0 && searches.length === 0) {
+          if (!context.toolCompat && finishReason === 'tool_calls' && parsedCalls.length > 0 && real.length === 0 && searches.length === 0) {
+            // 旧行为（TRAE_DESKTOP_TOOL_COMPAT=off）：把不支持的工具当最终文案拒绝，不续轮。
             const names = unmatched.length > 0
               ? [...new Set(unmatched)].join(', ')
-              : parsedCalls.map((c) => c.name).filter(Boolean).join(', ')
+              : parsedCalls.map(c => c.name).filter(Boolean).join(', ')
             emit('output', { response: `[当前客户端不支持桌面工具 ${names || 'unknown'}，请改用已声明工具或直接以文字回复。]` })
             if (aggUsage !== undefined) emit('token_usage', aggUsage)
             emit('done', { finish_reason: 'stop' })
             closed = true
             controller.close()
             return
+          }
+          if (context.toolCompat && finishReason === 'tool_calls' && unmatched.length > 0 && parsedCalls.length > 0) {
+            if (recoveryRounds >= MAX_RECOVERY_ROUNDS) {
+              if (aggUsage !== undefined) emit('token_usage', aggUsage)
+              emitError('Trae v5 工具错误恢复轮次超出上限', 'V5_TOOL_RECOVERY_EXHAUSTED')
+              closed = true
+              controller.close()
+              return
+            }
+            const names = [...new Set(unmatched)].join(', ')
+            // A tool this bridge cannot execute must be answered as a tool
+            // error on the same upstream turn, never surfaced as the final
+            // assistant text. Answering it lets the model recover and finish
+            // with a real summary. The whole round is answered as not executed
+            // (atomic) so every recorded call still gets a matching result.
+            if (ctxId === '') {
+              if (aggUsage !== undefined) emit('token_usage', aggUsage)
+              emitError('Trae v5 未返回用于续轮的 context_id', 'V5_NO_CONTEXT')
+              closed = true
+              controller.close()
+              return
+            }
+            const clientTools = [...context.tools.keys()].slice(0, 40)
+            const allowed = clientTools.length > 0 ? clientTools.join(', ') : '（无）'
+            const unsupported = new Set(unmatched)
+            const failureResults: V5ToolResultItem[] = parsedCalls.map(c => {
+              const id = c.id || `call_${randomBytes(8).toString('hex')}`
+              if (c.name === 'ToolSearch') {
+                const a = c.args
+                const wanted = Array.isArray(a['tool_names']) ? a['tool_names']
+                  : Array.isArray(a['names']) ? a['names']
+                  : a['tool_name'] !== undefined ? [a['tool_name']]
+                  : a['query'] !== undefined ? [a['query']] : []
+                return { toolCallId: id, name: 'ToolSearch', content: toolSearchResultText(wanted, context.tools) }
+              }
+              if (c.name === 'exec_tools') {
+                const targets = unmatchedByCall.get(c) ?? ['exec_tools']
+                const text = `工具不可用：桌面工具 ${names} 在当前 bridge 客户端不可用，本轮未执行。可用客户端工具：${allowed}。请改用已声明工具或直接以文字回复，不要再调用该桌面工具。`
+                const variant = context.execEnvelopeVariant
+                return {
+                  toolCallId: id,
+                  name: c.name,
+                  content: variant === 'off'
+                    ? text
+                    : buildExecToolsContent({
+                        parts: targets.map(name => ({ toolCallId: id, name, content: text })),
+                        wallTimeMs: 0,
+                        variant,
+                      }),
+                }
+              }
+              if (unsupported.has(c.name)) {
+                return {
+                  toolCallId: id,
+                  name: c.name,
+                  content: `工具不可用：桌面工具 ${names} 在当前 bridge 客户端不可用，本轮未执行。可用客户端工具：${allowed}。请改用已声明工具或直接以文字回复，不要再调用该桌面工具。`,
+                }
+              }
+              const target = c.name === 'DeferExecuteTool'
+                ? String(c.args['toolName'] ?? c.args['tool_name'] ?? c.args['name'] ?? '').trim() || c.name
+                : c.name
+              return {
+                toolCallId: id,
+                name: c.name,
+                content: `工具未执行：这一轮包含当前客户端不支持的桌面工具 ${names}（目标 ${target}）。请改用已声明工具（${allowed}）重新发起，或直接以文字回复。`,
+              }
+            })
+            recoveryRounds += 1
+            const nextRes = await continueWithToolResults(failureResults, 'recovery')
+            if (nextRes !== undefined) {
+              resp = nextRes
+              continue
+            }
             closed = true
             controller.close()
             return
@@ -1542,8 +1738,16 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
           }
 
           if (finishReason === 'tool_calls' && searches.length > 0 && real.length === 0) {
+            if (discoveryRounds >= MAX_DISCOVERY_ROUNDS) {
+              if (aggUsage !== undefined) emit('token_usage', aggUsage)
+              emitError('Trae v5 工具发现轮次超出上限', 'V5_TOOL_DISCOVERY_EXHAUSTED')
+              closed = true
+              controller.close()
+              return
+            }
             if (ctxId === '') {
-              emitError('Trae v5 未返回用于续轮的 context_id')
+              if (aggUsage !== undefined) emit('token_usage', aggUsage)
+              emitError('Trae v5 未返回用于续轮的 context_id', 'V5_NO_CONTEXT')
               closed = true
               controller.close()
               return
@@ -1560,48 +1764,15 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
                 content: toolSearchResultText(names, context.tools),
               }
             })
-            // Same constructor the gateway-driven tool round uses: one wire
-            // shape, one implementation.
-            const payload = buildAgentV5ToolResultBody(context.baseTurn, {
-              contextId: ctxId,
-              historyIdList: [...historyIds],
-              turn: {
-                ...turnIdsOf(context.baseTurn),
-                ...historyConversationId === '' ? {} : { conversation_id: historyConversationId },
-                ...historyAgentRunId === '' ? {} : { agent_run_id: historyAgentRunId },
-              },
-            }, discoveries)
-            const sealed = sealAgentV5Body(JSON.stringify(payload))
-            const headers = buildAgentV5Headers(context.credential, context.identity, sealed, context.url)
-            if (closed || context.signal?.aborted === true) return
-            requestAbort = new AbortController()
-            const headerTimer = setTimeout(() => requestAbort?.abort(new Error('v5-continuation-timeout')), 180_000)
-            let nextRes: Response
-            try {
-              nextRes = await context.fetchImpl(context.url, {
-                method: 'POST',
-                headers,
-                body: sealed.body,
-                signal: requestAbort.signal,
-              })
-            } catch (error) {
-              emitError(`Trae v5 工具发现续轮失败：${error instanceof Error ? error.message : String(error)}`, 'V5_STREAM_ERROR', { extra: { v5StreamError: true } })
-              closed = true
-              controller.close()
-              return
-            } finally {
-              clearTimeout(headerTimer)
+            discoveryRounds += 1
+            const nextRes = await continueWithToolResults(discoveries, 'discovery')
+            if (nextRes !== undefined) {
+              resp = nextRes
+              continue
             }
-            if (!nextRes.ok) {
-              const text = (await nextRes.text().catch(() => '')).slice(0, 512)
-              const classified = classifyV5Failure(nextRes.status, text)
-              emitError(text || `HTTP ${nextRes.status}`, classified?.status ?? nextRes.status, { extra: { v5ContinuationKind: classified?.kind ?? 'client' } })
-              closed = true
-              controller.close()
-              return
-            }
-            resp = nextRes
-            continue
+            closed = true
+            controller.close()
+            return
           }
 
           if (real.length > 0 && !HARD_FINISH_REASONS.has(finishReason)) {
@@ -1616,7 +1787,6 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
           controller.close()
           return
         }
-        emitError('Trae v5 工具发现轮次超出上限')
       } catch (error) {
         emitError(`Trae v5 流读取错误：${error instanceof Error ? error.message : String(error)}`, 'V5_STREAM_ERROR', { extra: { v5StreamError: true } })
       } finally {
@@ -1679,8 +1849,10 @@ export async function runTraeAgentV5Chat(
   }
 
   const url = traeEndpoint(REGION_GATEWAYS.cn.chat, TRAE_AGENT_V5_PATH)
+  const toolCompat = resolveToolCompat(options.toolCompat)
+  const execEnvelopeVariant = normalizeExecEnvelopeVariant(options.execEnvelope ?? process.env['TRAE_DESKTOP_EXEC_ENVELOPE']).variant
   const sendWithBudgetScale = async (scale: number): Promise<{ response: Response, built: V5BuiltBody }> => {
-    const built = buildAgentV5BodyWithBudgetScale(payload, requested, credential, identity, imageIds, scale)
+    const built = buildAgentV5BodyWithBudgetScale(payload, requested, credential, identity, imageIds, scale, toolCompat)
     const enc = sealAgentV5Body(JSON.stringify(built.body))
     const response = await client.fetchImpl(url, {
       method: 'POST',
@@ -1738,6 +1910,8 @@ export async function runTraeAgentV5Chat(
       signal,
       fetchImpl: client.fetchImpl,
       ...(options.log === undefined ? {} : { log: options.log }),
+      execEnvelopeVariant,
+      toolCompat,
       modelLabel: requested,
       // Derived from the body that was actually sent, not from "v5_session is
       // present": a forked (degraded) round must not report session state.

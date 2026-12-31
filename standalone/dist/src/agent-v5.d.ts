@@ -53,6 +53,9 @@ export interface V5ContinuationIds {
  * Fixture: `standalone/test/fixtures/agent-v5-tool-round-body.json`.
  */
 export declare function buildAgentV5ToolResultBody(baseTurn: Record<string, unknown>, ids: V5ContinuationIds, toolResults: readonly V5ToolResultItem[]): Record<string, unknown>;
-export declare function buildAgentV5Body(payload: Record<string, unknown>, model: string, credential: TraeCredential, identity: TraeIdentity, imageIds: readonly string[]): Record<string, unknown>;
+export declare function buildAgentV5Body(payload: Record<string, unknown>, model: string, credential: TraeCredential, identity: TraeIdentity, imageIds: readonly string[], opts?: {
+    toolCompat?: boolean;
+    execEnvelope?: string;
+}): Record<string, unknown>;
 export declare function runTraeAgentV5Chat(client: TraeAgentV3Client, bodyJson: string, signal?: AbortSignal, requestedModel?: string): Promise<TraeChatResult | undefined>;
 export {};

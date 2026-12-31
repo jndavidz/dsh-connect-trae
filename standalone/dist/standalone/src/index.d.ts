@@ -6,6 +6,8 @@
  */
 export { createTraeTransport } from './transport.ts';
 export type { TraeFingerprint, TraeTokenInput, TraeTokenObject, TraeTransport, TraeTransportOptions, } from './transport.ts';
+export { buildExecToolsContent, DEFAULT_EXEC_ENVELOPE, EXEC_ENVELOPE_VARIANTS, EXEC_TOOLS_NAME, normalizeExecEnvelopeVariant, } from '../../src/exec-envelope.ts';
+export type { ExecEnvelopePart, ExecEnvelopeVariant } from '../../src/exec-envelope.ts';
 export { isEnterpriseAccount, isTraeAccountId, normalizeTraeUidFusionInfo, TRAE_ACCOUNT_ID_RE, traeAccountId, traeAccountIdMatches, traeAccountIds, } from '../../src/credential.ts';
 export type { TraeCredential, TraeRefreshOutcome, TraeUidFusionInfo } from '../../src/credential.ts';
 export { buildTraeAgentTaskBody, buildTraeCnHeaders, buildTraeHeaders, normalizeTraeVersionCode, TRAE_CN_AGENT_TASK_PATH, TRAE_CN_TITLE_PATH, TRAE_VERSION_CODE_FALLBACK, traeEndpoint, } from '../../src/protocol.ts';

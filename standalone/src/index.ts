@@ -13,6 +13,16 @@ export type {
   TraeTransportOptions,
 } from './transport.ts'
 
+// exec_tools completion envelope（网关与协议核心共用的唯一实现）。
+export {
+  buildExecToolsContent,
+  DEFAULT_EXEC_ENVELOPE,
+  EXEC_ENVELOPE_VARIANTS,
+  EXEC_TOOLS_NAME,
+  normalizeExecEnvelopeVariant,
+} from '../../src/exec-envelope.ts'
+export type { ExecEnvelopePart, ExecEnvelopeVariant } from '../../src/exec-envelope.ts'
+
 // Credential types + pure account-id helpers (DSH-free split of auth.ts).
 export {
   isEnterpriseAccount,

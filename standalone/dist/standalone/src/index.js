@@ -5,6 +5,8 @@
  * See README.md for the contract, build/test commands and attribution.
  */
 export { createTraeTransport } from "./transport.js";
+// exec_tools completion envelope（网关与协议核心共用的唯一实现）。
+export { buildExecToolsContent, DEFAULT_EXEC_ENVELOPE, EXEC_ENVELOPE_VARIANTS, EXEC_TOOLS_NAME, normalizeExecEnvelopeVariant, } from "../../src/exec-envelope.js";
 // Credential types + pure account-id helpers (DSH-free split of auth.ts).
 export { isEnterpriseAccount, isTraeAccountId, normalizeTraeUidFusionInfo, TRAE_ACCOUNT_ID_RE, traeAccountId, traeAccountIdMatches, traeAccountIds, } from "../../src/credential.js";
 // Protocol: headers, endpoints, version-code normalisation (3.4.44/20261222 in agent-v5).

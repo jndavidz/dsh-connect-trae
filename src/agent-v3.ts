@@ -121,6 +121,10 @@ export interface AgentV3ClientOptions {
   identity(credential?: TraeCredential): Promise<TraeIdentity>
   route?: 'solo' | 'enterprise'
   log?: (message: string, detail?: unknown) => void
+  /** `exec_tools` result-envelope variant (`full` / `no-nested` / `minimal` / `off`); defaults to `TRAE_DESKTOP_EXEC_ENVELOPE`, then `full`. */
+  execEnvelope?: string
+  /** Desktop tool compatibility switch (default on); `false` or `TRAE_DESKTOP_TOOL_COMPAT=off` restores the legacy behaviour. */
+  toolCompat?: boolean
 }
 
 /** The slice of TraeSoloUpstreamClient this transport needs. */

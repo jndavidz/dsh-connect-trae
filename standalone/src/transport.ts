@@ -101,6 +101,17 @@ export interface TraeTransportOptions {
   catalogFunctions?: readonly string[]
   /** Injectable fetch (tests / proxies). Defaults to global `fetch`. */
   fetchImpl?: typeof fetch
+  /**
+   * `exec_tools` result-envelope variant (`full` / `no-nested` / `minimal` / `off`).
+   * Defaults to `TRAE_DESKTOP_EXEC_ENVELOPE`, then `full`.
+   */
+  execEnvelope?: string
+  /**
+   * Desktop tool compatibility switch (default on). `false` (or
+   * `TRAE_DESKTOP_TOOL_COMPAT=off`) restores the legacy full tool advertisement
+   * and the legacy text-only rejection of unsupported tools.
+   */
+  toolCompat?: boolean
   /** Optional diagnostic hook. Never receives token material from this module. */
   log?: (message: string, detail?: unknown) => void
 }
@@ -285,6 +296,8 @@ export function createTraeTransport(options: TraeTransportOptions): TraeTranspor
     ...options.baseUrl === undefined ? {} : { baseUrl: options.baseUrl },
     fetchImpl,
     ...options.log === undefined ? {} : { log: options.log },
+    ...options.execEnvelope === undefined ? {} : { execEnvelope: options.execEnvelope },
+    ...options.toolCompat === undefined ? {} : { toolCompat: options.toolCompat },
     // Always enable the CN chain (v5 -> v3 -> legacy) for the standalone core.
     agentV3: true,
     ...catalogFunctions === undefined ? {} : { directoryFunctions: catalogFunctions },

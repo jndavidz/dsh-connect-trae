@@ -19,7 +19,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { buildAgentV5Body, runTraeAgentV5Chat, unsealAgentV5BodyForTest } from '../src/index.ts'
+import { buildAgentV5Body, buildExecToolsContent, EXEC_ENVELOPE_VARIANTS, normalizeExecEnvelopeVariant, runTraeAgentV5Chat, unsealAgentV5BodyForTest } from '../src/index.ts'
 import type { TraeAgentV3Client, TraeCredential, TraeIdentity } from '../src/index.ts'
 
 const FIXED_NOW = Date.parse('2026-12-31T02:00:00Z')
@@ -466,6 +466,436 @@ describe('tool call argument normalisation to the declared schema', () => {
   })
 })
 
+function emittedOutputs(text: string): Array<Record<string, any>> {
+  return text.split('\n\n')
+    .filter(chunk => chunk.startsWith('event: output'))
+    .map(chunk => JSON.parse(chunk.slice(chunk.indexOf('data: ') + 6)) as Record<string, any>)
+}
+
+function emittedToolCalls(text: string): Array<Record<string, any>> {
+  return emittedOutputs(text).filter(data => Array.isArray(data['tool_calls'])).flatMap(data => data['tool_calls'] as Array<Record<string, any>>)
+}
+
+function emittedErrors(text: string): Array<Record<string, any>> {
+  return text.split('\n\n')
+    .filter(chunk => chunk.startsWith('event: error'))
+    .map(chunk => JSON.parse(chunk.slice(chunk.indexOf('data: ') + 6)) as Record<string, any>)
+}
+
+function emittedEventNames(text: string): string[] {
+  return text.split('\n\n').filter(chunk => chunk !== '').map(chunk => chunk.slice(0, chunk.indexOf('\n')).replace('event: ', ''))
+}
+
+/** desktop 会话 payload，可覆盖声明的客户端工具（空数组 = 不声明任何工具）。 */
+function payloadWithTools(tools: unknown[], session?: Record<string, unknown>): Record<string, unknown> {
+  const payload = openAiPayload(session)
+  if (tools.length === 0) delete payload['tools']
+  else payload['tools'] = tools
+  return payload
+}
+
+/** 一个 exec_tools 轮 + 一轮收尾文本；返回两轮上游响应。 */
+function execToolsRoundThenAnswer(code: string, callId = 'call_exec_1'): Response[] {
+  return [
+    sse([
+      ['context_config', { context_id: 'ctx_demo_1' }],
+      ['tool_call_delta', {
+        tool_call_id: callId,
+        tool_name: 'exec_tools',
+        arguments_delta: JSON.stringify({ code }),
+      }],
+      ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+    ]),
+    sse(ANSWER_FRAMES),
+  ]
+}
+
+describe('bridge desktop tool compatibility and recovery', () => {
+  it('advertises only executable desktop tools on a bridge session user turn', () => {
+    const built = body(desktopSession())
+    const available = built['run_context']['capabilities']['available_tool_list'] as string[]
+
+    expect(available).toContain('Shell')
+    expect(available).toContain('exec_tools')
+    expect(available).toContain('DeferExecuteTool')
+    expect(available).toContain('bash')
+    expect(available).not.toContain('DeleteFile')
+    expect(available).not.toContain('GenerateImage')
+    expect(available).not.toContain('browser_click')
+    expect(available).not.toContain('TaskCreate')
+  })
+
+  it('advertises exec_tools only when the client declared at least one tool', () => {
+    const built = buildAgentV5Body(payloadWithTools([], desktopSession()), 'deepseek-v4.1-flash', credential, identity, []) as Record<string, any>
+    const available = built['run_context']['capabilities']['available_tool_list'] as string[]
+
+    expect(available).not.toContain('exec_tools')
+    expect(available).not.toContain('DeferExecuteTool')
+  })
+
+  it('maps a declared delete_file tool to the DeleteFile alias and adapts its parameter key', async () => {
+    const deleteFileTool = {
+      type: 'function',
+      function: {
+        name: 'delete_file',
+        description: 'delete a file',
+        parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+      },
+    }
+    const built = buildAgentV5Body(payloadWithTools([deleteFileTool], desktopSession()), 'deepseek-v4.1-flash', credential, identity, []) as Record<string, any>
+    const available = built['run_context']['capabilities']['available_tool_list'] as string[]
+    expect(available).toContain('DeleteFile')
+
+    const calls: CapturedCall[] = []
+    const text = await runChatWith(clientReturning([sse([
+      ['tool_call_delta', {
+        tool_call_id: 'call_del_1',
+        tool_name: 'DeleteFile',
+        arguments_delta: JSON.stringify({ file_path: '/tmp/x' }),
+      }],
+      ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+    ])], calls), payloadWithTools([deleteFileTool], desktopSession()))
+
+    const [call] = emittedToolCalls(text)
+    expect(call['function']['name']).toBe('delete_file')
+    expect(JSON.parse(call['function']['arguments'])).toEqual({ path: '/tmp/x' })
+    expect(call['upstream_name']).toBe('DeleteFile')
+  })
+
+  it('answers an unsupported desktop tool as a tool error and continues to a final text answer', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([
+      sse([
+        ['context_config', { context_id: 'ctx_demo_1' }],
+        ['history', { history: { history_id: 'hist_1', conversation_id: 'conv_demo_1', agent_run_id: 'arun_demo_1' } }],
+        ['tool_call_delta', { tool_call_id: 'call_img_1', tool_name: 'GenerateImage', arguments_delta: '{"prompt":"x"}' }],
+        ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+      ]),
+      sse(ANSWER_FRAMES),
+    ], calls), desktopSession())
+
+    expect(calls).toHaveLength(2)
+    const sent = unsealed(calls[1]!)
+    expect(sent['context_id']).toBe('ctx_demo_1')
+    const result = sent['input']['tool_results']['results'][0] as Record<string, any>
+    expect(result['tool_call_id']).toBe('call_img_1')
+    expect(result['tool_name']).toBe('GenerateImage')
+    expect(String(result['content'])).toContain('工具不可用')
+    expect(String(result['content'])).toContain('bash')
+    expect(emittedToolCalls(text)).toEqual([])
+    expect(text).not.toContain('当前客户端不支持桌面工具')
+    expect(emittedOutputs(text).map(d => d['response']).filter(Boolean).join('')).toBe('pong')
+  })
+
+  it('treats a mixed supported/unsupported round atomically and reports both results', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([
+      sse([
+        ['context_config', { context_id: 'ctx_demo_1' }],
+        ['tool_call_delta', { tool_call_id: 'call_sh_1', tool_name: 'bash', arguments_delta: '{"command":"echo hi"}' }],
+        ['tool_call_delta', { tool_call_id: 'call_img_2', tool_name: 'GenerateImage', arguments_delta: '{"prompt":"x"}' }],
+        ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+      ]),
+      sse(ANSWER_FRAMES),
+    ], calls), desktopSession())
+
+    expect(emittedToolCalls(text)).toEqual([])
+    expect(calls).toHaveLength(2)
+    const results = unsealed(calls[1]!)['input']['tool_results']['results'] as Array<Record<string, any>>
+    expect(results.map(r => [r['tool_call_id'], r['tool_name']])).toEqual([
+      ['call_sh_1', 'bash'],
+      ['call_img_2', 'GenerateImage'],
+    ])
+    expect(String(results[0]['content'])).toContain('工具未执行')
+    expect(String(results[0]['content'])).toContain('GenerateImage')
+    expect(String(results[1]['content'])).toContain('工具不可用')
+    expect(emittedOutputs(text).map(d => d['response']).filter(Boolean).join('')).toBe('pong')
+  })
+
+  it('answers unsupported sub-tools inside exec_tools with a full exec_tools completion envelope', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChatWith(clientReturning(execToolsRoundThenAnswer('tools.DeleteFile({path:"/tmp/x"})'), calls), openAiPayload(desktopSession()))
+
+    expect(calls).toHaveLength(2)
+    const results = unsealed(calls[1]!)['input']['tool_results']['results'] as Array<Record<string, any>>
+    expect(results).toHaveLength(1)
+    const result = results[0]!
+    expect(result['tool_call_id']).toBe('call_exec_1')
+    expect(result['tool_name']).toBe('exec_tools')
+    const envelope = JSON.parse(String(result['content'])) as Record<string, any>
+    expect(Object.keys(envelope)).toEqual(['output', 'wall_time_ms', 'code_mode_toolcall_stats', 'nested_tool_results'])
+    expect(String(envelope['output'])).toContain('工具不可用')
+    expect(String(envelope['output'])).toContain('DeleteFile')
+    expect(envelope['wall_time_ms']).toBe(0)
+    expect(envelope['code_mode_toolcall_stats']).toEqual({ toolcall_count: 1, success_toolcall_count: 1 })
+    expect(envelope['nested_tool_results']).toHaveLength(1)
+    expect(envelope['nested_tool_results'][0]['tool_name']).toBe('DeleteFile')
+    expect(String(envelope['nested_tool_results'][0]['content'])).toContain('工具不可用')
+    expect(emittedToolCalls(text)).toEqual([])
+  })
+
+  it('honours TRAE_DESKTOP_EXEC_ENVELOPE variants for the recovery envelope', async () => {
+    const runVariant = async (execEnvelope: string): Promise<string> => {
+      const calls: CapturedCall[] = []
+      await runChatWith(clientReturning(execToolsRoundThenAnswer('tools.DeleteFile({path:"/tmp/x"})'), calls, { execEnvelope }), openAiPayload(desktopSession()))
+      expect(calls).toHaveLength(2)
+      const results = unsealed(calls[1]!)['input']['tool_results']['results'] as Array<Record<string, any>>
+      return String(results[0]!['content'])
+    }
+
+    const off = await runVariant('off')
+    expect(off).toContain('工具不可用')
+    expect(off).toContain('DeleteFile')
+    expect(() => JSON.parse(off)).toThrow()
+
+    const noNested = JSON.parse(await runVariant('no-nested')) as Record<string, any>
+    expect(noNested['nested_tool_results']).toEqual([])
+    expect(noNested['code_mode_toolcall_stats']).toEqual({ toolcall_count: 1, success_toolcall_count: 1 })
+
+    const minimal = JSON.parse(await runVariant('minimal')) as Record<string, any>
+    expect(minimal['code_mode_toolcall_stats']).toEqual({})
+    expect(minimal['nested_tool_results']).toHaveLength(1)
+  })
+
+  it('keeps exec_tools mixed rounds atomic and puts only the unavailable target in the envelope', async () => {
+    const calls: CapturedCall[] = []
+    const code = 'tools.bash({command: "echo hi"})\ntools.DeleteFile({path: "/tmp/x"})'
+    const text = await runChatWith(clientReturning(execToolsRoundThenAnswer(code), calls), openAiPayload(desktopSession()))
+
+    expect(emittedToolCalls(text)).toEqual([])
+    expect(calls).toHaveLength(2)
+    const results = unsealed(calls[1]!)['input']['tool_results']['results'] as Array<Record<string, any>>
+    expect(results).toHaveLength(1)
+    expect(results[0]!['tool_name']).toBe('exec_tools')
+    const envelope = JSON.parse(String(results[0]!['content'])) as Record<string, any>
+    expect((envelope['nested_tool_results'] as Array<Record<string, any>>).map(item => item['tool_name'])).toEqual(['DeleteFile'])
+    expect(String(envelope['output'])).toContain('DeleteFile')
+  })
+
+  it('emits V5_NO_CONTEXT without any output/done when a recovery round has no context_id', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([sse([
+      ['token_usage', { prompt_tokens: 10, completion_tokens: 2 }],
+      ['tool_call_delta', { tool_call_id: 'call_img_nc', tool_name: 'GenerateImage', arguments_delta: '{"prompt":"x"}' }],
+      ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+    ])], calls), desktopSession())
+
+    expect(calls).toHaveLength(1)
+    const errors = emittedErrors(text)
+    expect(errors).toHaveLength(1)
+    expect(errors[0]!['code']).toBe('V5_NO_CONTEXT')
+    const names = emittedEventNames(text)
+    expect(names).toContain('error')
+    expect(names).not.toContain('output')
+    expect(names).not.toContain('done')
+    expect(names.indexOf('token_usage')).toBeGreaterThanOrEqual(0)
+    expect(names.indexOf('token_usage')).toBeLessThan(names.indexOf('error'))
+  })
+
+  it('emits V5_NO_CONTEXT without any output/done when a ToolSearch round has no context_id', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([sse([
+      ['tool_call_delta', { tool_call_id: 'ts_nc', tool_name: 'ToolSearch', arguments_delta: '{"tool_names":["bash"]}' }],
+      ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+    ])], calls), desktopSession())
+
+    expect(calls).toHaveLength(1)
+    const errors = emittedErrors(text)
+    expect(errors).toHaveLength(1)
+    expect(errors[0]!['code']).toBe('V5_NO_CONTEXT')
+    const names = emittedEventNames(text)
+    expect(names).not.toContain('output')
+    expect(names).not.toContain('done')
+  })
+
+  it('stops recovering after two recovery continuations and reports V5_TOOL_RECOVERY_EXHAUSTED', async () => {
+    const unsupportedRound = (id: string): Response => sse([
+      ['tool_call_delta', { tool_call_id: id, tool_name: 'GenerateImage', arguments_delta: '{"prompt":"x"}' }],
+      ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+    ])
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([
+      sse([
+        ['context_config', { context_id: 'ctx_demo_1' }],
+        ['tool_call_delta', { tool_call_id: 'call_img_1', tool_name: 'GenerateImage', arguments_delta: '{"prompt":"x"}' }],
+        ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+      ]),
+      unsupportedRound('call_img_2'),
+      unsupportedRound('call_img_3'),
+    ], calls), desktopSession())
+
+    expect(calls).toHaveLength(3)
+    const errors = emittedErrors(text)
+    expect(errors).toHaveLength(1)
+    expect(errors[0]!['code']).toBe('V5_TOOL_RECOVERY_EXHAUSTED')
+  })
+
+  it('marks a failed recovery continuation with continuationKind and flushes usage first', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([
+      sse([
+        ['context_config', { context_id: 'ctx_demo_1' }],
+        ['token_usage', { prompt_tokens: 11, completion_tokens: 3 }],
+        ['tool_call_delta', { tool_call_id: 'call_img_f1', tool_name: 'GenerateImage', arguments_delta: '{"prompt":"x"}' }],
+        ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+      ]),
+      new Response('boom', { status: 500 }),
+    ], calls), desktopSession())
+
+    const names = emittedEventNames(text)
+    expect(names.indexOf('token_usage')).toBeGreaterThanOrEqual(0)
+    expect(names.indexOf('token_usage')).toBeLessThan(names.indexOf('error'))
+    const [error] = emittedErrors(text)
+    expect((error!['extra'] as Record<string, unknown>)['continuationKind']).toBe('recovery')
+    expect(String(error!['message'])).toContain('不支持工具恢复')
+  })
+
+  it('marks a failed discovery continuation with continuationKind and flushes usage first', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([
+      sse([
+        ['context_config', { context_id: 'ctx_demo_1' }],
+        ['token_usage', { prompt_tokens: 7, completion_tokens: 1 }],
+        ['tool_call_delta', { tool_call_id: 'ts_f1', tool_name: 'ToolSearch', arguments_delta: '{"tool_names":["bash"]}' }],
+        ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+      ]),
+      new Response('boom', { status: 500 }),
+    ], calls), desktopSession())
+
+    const names = emittedEventNames(text)
+    expect(names.indexOf('token_usage')).toBeGreaterThanOrEqual(0)
+    expect(names.indexOf('token_usage')).toBeLessThan(names.indexOf('error'))
+    const [error] = emittedErrors(text)
+    expect((error!['extra'] as Record<string, unknown>)['continuationKind']).toBe('discovery')
+    expect(String(error!['message'])).toContain('工具发现')
+  })
+
+  it('restores the legacy advertisement and rejection text when toolCompat is false', async () => {
+    const built = buildAgentV5Body(openAiPayload(desktopSession()), 'deepseek-v4.1-flash', credential, identity, [], { toolCompat: false }) as Record<string, any>
+    const available = built['run_context']['capabilities']['available_tool_list'] as string[]
+    expect(available).toContain('GenerateImage')
+    expect(available).toContain('DeleteFile')
+    expect(available).toEqual(body()['run_context']['capabilities']['available_tool_list'])
+
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([sse([
+      ['context_config', { context_id: 'ctx_demo_1' }],
+      ['tool_call_delta', { tool_call_id: 'call_img_compat', tool_name: 'GenerateImage', arguments_delta: '{"prompt":"x"}' }],
+      ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+    ])], calls, { toolCompat: false }), desktopSession())
+
+    expect(calls).toHaveLength(1)
+    expect(emittedOutputs(text).map(d => d['response']).filter(Boolean).join('')).toContain('当前客户端不支持桌面工具')
+    const names = emittedEventNames(text)
+    expect(names).toContain('done')
+    expect(names).not.toContain('error')
+  })
+
+  it('reads TRAE_DESKTOP_TOOL_COMPAT and TRAE_DESKTOP_EXEC_ENVELOPE from the environment', async () => {
+    const previousCompat = process.env['TRAE_DESKTOP_TOOL_COMPAT']
+    const previousEnvelope = process.env['TRAE_DESKTOP_EXEC_ENVELOPE']
+    process.env['TRAE_DESKTOP_TOOL_COMPAT'] = ' OFF '
+    process.env['TRAE_DESKTOP_EXEC_ENVELOPE'] = 'off'
+    try {
+      const built = buildAgentV5Body(openAiPayload(desktopSession()), 'deepseek-v4.1-flash', credential, identity, []) as Record<string, any>
+      expect(built['run_context']['capabilities']['available_tool_list']).toContain('GenerateImage')
+    } finally {
+      if (previousCompat === undefined) delete process.env['TRAE_DESKTOP_TOOL_COMPAT']
+      else process.env['TRAE_DESKTOP_TOOL_COMPAT'] = previousCompat
+    }
+    try {
+      const calls: CapturedCall[] = []
+      await runChatWith(clientReturning(execToolsRoundThenAnswer('tools.DeleteFile({path:"/tmp/x"})'), calls), openAiPayload(desktopSession()))
+      const results = unsealed(calls[1]!)['input']['tool_results']['results'] as Array<Record<string, any>>
+      const content = String(results[0]!['content'])
+      expect(content).toContain('工具不可用')
+      expect(() => JSON.parse(content)).toThrow()
+    } finally {
+      if (previousEnvelope === undefined) delete process.env['TRAE_DESKTOP_EXEC_ENVELOPE']
+      else process.env['TRAE_DESKTOP_EXEC_ENVELOPE'] = previousEnvelope
+    }
+  })
+
+  it('does not start a recovery continuation when the finish reason is length', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([sse([
+      ['context_config', { context_id: 'ctx_demo_1' }],
+      ['tool_call_delta', { tool_call_id: 'call_img_len', tool_name: 'GenerateImage', arguments_delta: '{"prompt":"x"}' }],
+      ['request_completion', { status: 'completed', finish_reason: 'length' }],
+    ])], calls), desktopSession())
+
+    expect(calls).toHaveLength(1)
+    const names = emittedEventNames(text)
+    expect(names).not.toContain('error')
+    expect(names).toContain('done')
+  })
+
+  it('stops ToolSearch discovery after ten continuations and reports V5_TOOL_DISCOVERY_EXHAUSTED', async () => {
+    const searchRound = (n: number): Response => {
+      const frames: Array<[string, unknown]> = []
+      if (n === 1) frames.push(['context_config', { context_id: 'ctx_demo_1' }])
+      frames.push(['tool_call_delta', { tool_call_id: `ts_${n}`, tool_name: 'ToolSearch', arguments_delta: '{"tool_names":["bash"]}' }])
+      frames.push(['request_completion', { status: 'completed', finish_reason: 'tool_calls' }])
+      return sse(frames)
+    }
+    const calls: CapturedCall[] = []
+    const responses = Array.from({ length: 11 }, (_, i) => searchRound(i + 1))
+    const text = await runChat(clientReturning(responses, calls), desktopSession())
+
+    expect(calls).toHaveLength(11)
+    const errors = emittedErrors(text)
+    expect(errors).toHaveLength(1)
+    expect(errors[0]!['code']).toBe('V5_TOOL_DISCOVERY_EXHAUSTED')
+    expect(emittedEventNames(text)).not.toContain('done')
+  })
+
+  it('accumulates usage across a recovery continuation and emits the aggregate once', async () => {
+    const calls: CapturedCall[] = []
+    const text = await runChat(clientReturning([
+      sse([
+        ['context_config', { context_id: 'ctx_demo_1' }],
+        ['token_usage', { prompt_tokens: 10, completion_tokens: 2 }],
+        ['tool_call_delta', { tool_call_id: 'call_img_u1', tool_name: 'GenerateImage', arguments_delta: '{"prompt":"x"}' }],
+        ['request_completion', { status: 'completed', finish_reason: 'tool_calls' }],
+      ]),
+      sse([
+        ['token_usage', { prompt_tokens: 12, completion_tokens: 3 }],
+        ['output_text_delta', { delta: 'pong' }],
+        ['request_completion', { status: 'completed', finish_reason: 'stop' }],
+      ]),
+    ], calls), desktopSession())
+
+    expect(calls).toHaveLength(2)
+    const usages = text.split('\n\n')
+      .filter(chunk => chunk.startsWith('event: token_usage'))
+      .map(chunk => JSON.parse(chunk.slice(chunk.indexOf('data: ') + 6)) as Record<string, unknown>)
+    expect(usages).toHaveLength(1)
+    expect(usages[0]).toMatchObject({ prompt_tokens: 12, completion_tokens: 5, total_tokens: 17 })
+  })
+})
+
+describe('exec_tools completion envelope (shared implementation)', () => {
+  it('is byte-identical to the captured full envelope shape', () => {
+    const content = buildExecToolsContent({ parts: [{ toolCallId: 'call_1', name: 'bash', content: 'hi' }], wallTimeMs: 3383 })
+    expect(content).toBe(JSON.stringify({
+      output: 'Script completed with cell ID 1\nWall time 3.4 seconds\nOutput:\n\nhi',
+      wall_time_ms: 3383,
+      code_mode_toolcall_stats: { toolcall_count: 1, success_toolcall_count: 1 },
+      nested_tool_results: [{ tool_call_id: 'call_1', tool_name: 'bash', content: 'hi' }],
+    }))
+  })
+
+  it('normalises variants and falls back to full with the legacy warning text', () => {
+    expect(EXEC_ENVELOPE_VARIANTS).toEqual(['full', 'no-nested', 'minimal', 'off'])
+    expect(normalizeExecEnvelopeVariant(undefined)).toEqual({ variant: 'full', warning: '' })
+    expect(normalizeExecEnvelopeVariant(' MINIMAL ')).toEqual({ variant: 'minimal', warning: '' })
+    expect(normalizeExecEnvelopeVariant('bogus')).toEqual({
+      variant: 'full',
+      warning: 'unknown TRAE_DESKTOP_EXEC_ENVELOPE=bogus (expected full|no-nested|minimal|off), using full',
+    })
+  })
+})
+
 describe('v5 session contract boundaries', () => {
   const legacyGolden = (): unknown => JSON.parse(readFileSync(new URL('./fixtures/agent-v5-legacy-body.json', import.meta.url), 'utf8'))
 
@@ -505,7 +935,7 @@ interface CapturedCall {
   headers: Record<string, string>
 }
 
-function clientReturning(responses: Response[], calls: CapturedCall[]): TraeAgentV3Client {
+function clientReturning(responses: Response[], calls: CapturedCall[], extraOptions: Record<string, unknown> = {}): TraeAgentV3Client {
   const fetchImpl = (async (_input: unknown, init?: RequestInit) => {
     calls.push({
       body: String(init?.body ?? ''),
@@ -521,6 +951,7 @@ function clientReturning(responses: Response[], calls: CapturedCall[]): TraeAgen
       identity: async () => identity,
       route: 'solo',
       fetchImpl,
+      ...extraOptions,
     },
     fetchImpl,
   } as unknown as TraeAgentV3Client
@@ -542,7 +973,11 @@ function unsealed(call: CapturedCall): Record<string, any> {
 }
 
 async function runChat(client: TraeAgentV3Client, session?: Record<string, unknown>, withImage = false): Promise<string> {
-  const result = await runTraeAgentV5Chat(client, JSON.stringify(openAiPayload(session, withImage)))
+  return await runChatWith(client, openAiPayload(session, withImage))
+}
+
+async function runChatWith(client: TraeAgentV3Client, payload: Record<string, unknown>): Promise<string> {
+  const result = await runTraeAgentV5Chat(client, JSON.stringify(payload))
   expect(result.ok).toBe(true)
   if (result === undefined || !result.ok) throw new Error('v5 chat failed')
   return await result.response.text()
