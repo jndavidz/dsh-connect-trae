@@ -781,3 +781,26 @@ describe('2001 message routing (issue #111)', () => {
     expect(text).toContain('has not published its function config')
   })
 })
+
+describe('symbolic upstream failure codes (empty tool-call guard)', () => {
+  it('classifies EMPTY_TOOL_CALLS_AFTER_RETRY as 502/server and keeps the code readable', async () => {
+    const result = await bridgeTraeSoloStreamOrFail(traeStream([
+      'event: error\ndata: {"code":"EMPTY_TOOL_CALLS_AFTER_RETRY","message":"no tool_calls after one retry"}\n\n',
+      'event: done\ndata: {"finish_reason":"stop"}\n\n',
+    ]), 'glm-5.2')
+    expect(result).toEqual({
+      ok: false,
+      status: 502,
+      kind: 'server',
+      code: 'EMPTY_TOOL_CALLS_AFTER_RETRY',
+      message: 'Trae reported an upstream error · Trae code EMPTY_TOOL_CALLS_AFTER_RETRY · upstream: no tool_calls after one retry',
+    })
+  })
+
+  it('describeTraeFailure keeps a symbolic code instead of inventing a numeric-only message', () => {
+    const text = describeTraeFailure({ code: 'EMPTY_TOOL_CALLS', message: 'empty tool call stream error' })
+    expect(text).toContain('Trae reported an upstream error')
+    expect(text).toContain('Trae code EMPTY_TOOL_CALLS')
+    expect(text).toContain('upstream: empty tool call stream error')
+  })
+})

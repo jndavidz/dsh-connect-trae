@@ -155,6 +155,8 @@ export interface TraeSoloClientOptions {
     toolCompat?: boolean;
     /** Mixed discovery-round closure switch (default on); `false` or `TRAE_MIXED_DISCOVERY=off` restores immediate delivery (issue #169 risk). */
     mixedDiscovery?: boolean;
+    /** Empty tool-call turn guard/retry switch (default on); `false` or `TRAE_EMPTY_TOOL_CALL_GUARD=off` disables detection and retry. */
+    emptyToolCallGuard?: boolean;
     /**
      * CN consumer panels use the official agent-v3 `create_agent_task` transport
      * for chat and its `solo_agent` model roster. Current-turn images are rejected

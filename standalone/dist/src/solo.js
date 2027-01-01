@@ -3,6 +3,7 @@ import { TRAE_SOLO_FUNCTION } from "./model-order.js";
 import { buildTraeCnHeaders, traeEndpoint } from "./protocol.js";
 import { runTraeAgentV3Chat } from "./agent-v3.js";
 import { runTraeAgentV5Chat } from "./agent-v5.js";
+import { guardEmptyToolCallTurn } from "./empty-tool-call-guard.js";
 import { normalizeTraeToolSchema } from "./raw-chat.js";
 import { parseTraeActivityDiscount } from "./promo.js";
 import { assertSupportedRegion, REGION_GATEWAYS, TRAE_ENTERPRISE_HOST, regionOfCredential } from "./region.js";
@@ -478,12 +479,29 @@ export class TraeSoloUpstreamClient {
             // with 4011/U002 since 2026-12-26. Try v5 first, then fall back to v3 and
             // legacy llm_utils_chat when v5 cannot serve this model/endpoint or
             // rejects this channel with U002 while v3 may still admit it.
+            const guardEnabled = this.options.emptyToolCallGuard !== false;
             const v5 = await runTraeAgentV5Chat({ options: this.options, fetchImpl: this.fetchImpl }, bodyJson, signal);
-            if (v5 !== undefined)
-                return v5;
+            if (v5 !== undefined) {
+                if (!guardEnabled)
+                    return v5;
+                return await guardEmptyToolCallTurn(v5, {
+                    route: 'v5',
+                    signal,
+                    log: this.options.log,
+                    retry: () => runTraeAgentV5Chat({ options: this.options, fetchImpl: this.fetchImpl }, bodyJson, signal),
+                });
+            }
             const result = await runTraeAgentV3Chat({ options: this.options, fetchImpl: this.fetchImpl }, bodyJson, signal);
-            if (result !== undefined)
-                return result;
+            if (result !== undefined) {
+                if (!guardEnabled)
+                    return result;
+                return await guardEmptyToolCallTurn(result, {
+                    route: 'v3',
+                    signal,
+                    log: this.options.log,
+                    retry: () => runTraeAgentV3Chat({ options: this.options, fetchImpl: this.fetchImpl }, bodyJson, signal),
+                });
+            }
         }
         let prepared;
         try {

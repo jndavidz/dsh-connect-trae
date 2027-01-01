@@ -173,6 +173,7 @@ export function createTraeTransport(options) {
         ...options.execEnvelope === undefined ? {} : { execEnvelope: options.execEnvelope },
         ...options.toolCompat === undefined ? {} : { toolCompat: options.toolCompat },
         ...options.mixedDiscovery === undefined ? {} : { mixedDiscovery: options.mixedDiscovery },
+        ...options.emptyToolCallGuard === undefined ? {} : { emptyToolCallGuard: options.emptyToolCallGuard },
         // Always enable the CN chain (v5 -> v3 -> legacy) for the standalone core.
         agentV3: true,
         ...catalogFunctions === undefined ? {} : { directoryFunctions: catalogFunctions },

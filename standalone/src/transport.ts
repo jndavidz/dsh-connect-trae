@@ -118,6 +118,12 @@ export interface TraeTransportOptions {
    * mixed ToolSearch round (legacy issue #169 behaviour for rollback).
    */
   mixedDiscovery?: boolean
+  /**
+   * Empty tool-call turn guard/retry switch (default on). `false` (or
+   * `TRAE_EMPTY_TOOL_CALL_GUARD=off`) restores the legacy behaviour of ending
+   * the turn silently when the upstream reports `tool_calls` with none.
+   */
+  emptyToolCallGuard?: boolean
   /** Optional diagnostic hook. Never receives token material from this module. */
   log?: (message: string, detail?: unknown) => void
 }
@@ -312,6 +318,7 @@ export function createTraeTransport(options: TraeTransportOptions): TraeTranspor
     ...options.execEnvelope === undefined ? {} : { execEnvelope: options.execEnvelope },
     ...options.toolCompat === undefined ? {} : { toolCompat: options.toolCompat },
     ...options.mixedDiscovery === undefined ? {} : { mixedDiscovery: options.mixedDiscovery },
+    ...options.emptyToolCallGuard === undefined ? {} : { emptyToolCallGuard: options.emptyToolCallGuard },
     // Always enable the CN chain (v5 -> v3 -> legacy) for the standalone core.
     agentV3: true,
     ...catalogFunctions === undefined ? {} : { directoryFunctions: catalogFunctions },

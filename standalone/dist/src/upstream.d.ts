@@ -15,6 +15,7 @@ export type TraeChatResult =
     ok: false;
     status: number;
     kind: TraeUpstreamErrorKind;
+    code?: string;
     message: string;
     incomplete?: boolean;
 };
@@ -37,9 +38,9 @@ export type TraeChatResult =
 export declare class TraeStreamFailure extends Error {
     readonly kind: TraeUpstreamErrorKind;
     readonly status: number;
-    readonly traeCode?: number | undefined;
+    readonly traeCode?: number | string | undefined;
     name: string;
-    constructor(message: string, kind: TraeUpstreamErrorKind, status: number, traeCode?: number | undefined);
+    constructor(message: string, kind: TraeUpstreamErrorKind, status: number, traeCode?: number | string | undefined);
 }
 export interface TraeUpstreamClient {
     chatStream(bodyJson: string, signal?: AbortSignal): Promise<TraeChatResult>;

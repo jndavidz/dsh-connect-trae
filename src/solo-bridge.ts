@@ -23,7 +23,8 @@ interface OpenAIToolCallDelta {
  * event, or any event carrying a `code` at or above Trae's error band.
  */
 export interface TraeFailure {
-  code?: number
+  /** Trae's numeric error code, or a symbolic protocol code (e.g. EMPTY_TOOL_CALLS). */
+  code?: number | string
   message: string
   extra?: unknown
 }
@@ -123,10 +124,13 @@ export function describeTraeFailure(failure: TraeFailure): string {
   const plan = traeErrorPlan(failure.extra)
   const incomplete = typeof failure.extra === 'object' && failure.extra !== null
     && (failure.extra as { agentV3Incomplete?: unknown }).agentV3Incomplete === true
-  const hint = failure.code === 2001 && /promo request identity/i.test(failure.message)
+  const numericCode = typeof failure.code === 'number' ? failure.code : undefined
+  const hint = numericCode === 2001 && /promo request identity/i.test(failure.message)
     ? PROMO_IDENTITY_HINT
     : incomplete ? 'Trae returned an incomplete response'
-      : failure.code === undefined ? 'Trae refused the request' : TRAE_ERROR_HINTS[failure.code] ?? 'Trae refused the request'
+      : numericCode !== undefined ? TRAE_ERROR_HINTS[numericCode] ?? 'Trae refused the request'
+        : typeof failure.code === 'string' ? 'Trae reported an upstream error'
+          : 'Trae refused the request'
   const parts = [
     hint,
     ...plan === undefined ? [] : [`plan ${plan}`],
@@ -172,6 +176,9 @@ export function describeTraeFailure(failure: TraeFailure): string {
  * condition that is retryable by definition.
  */
 function classifyTraeFailure(failure: TraeFailure): { status: number; kind: TraeUpstreamErrorKind } {
+  // Symbolic protocol codes (e.g. EMPTY_TOOL_CALLS from the gateway guard) are
+  // upstream/server failures, never a malformed client request.
+  if (typeof failure.code === 'string') return { status: 502, kind: 'server' }
   if (typeof failure.extra === 'object' && failure.extra !== null) {
     const continuationKind = (failure.extra as { v5ContinuationKind?: unknown }).v5ContinuationKind
     if (continuationKind === 'authentication') return { status: 401, kind: 'authentication' }
@@ -220,10 +227,14 @@ const KNOWN_FAILURE_CODES: ReadonlySet<number> = new Set(Object.keys(TRAE_ERROR_
  * working the day the code arrives as `"3004"` — the failure would fall through
  * to a codeless `client` verdict with nothing in the logs to say why.
  */
-function traeCodeOf(payload: Record<string, unknown> | undefined): number | undefined {
+function traeCodeOf(payload: Record<string, unknown> | undefined): number | string | undefined {
   const raw = payload?.['code']
   if (typeof raw === 'number' && Number.isFinite(raw)) return raw
-  if (typeof raw === 'string' && /^\d+$/.test(raw)) return Number(raw)
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (/^\d+$/.test(trimmed)) return Number(trimmed)
+    if (trimmed !== '') return trimmed
+  }
   return undefined
 }
 
@@ -232,7 +243,7 @@ function traeFailureOf(decoded: ReturnType<typeof decodeTraeEvent>): TraeFailure
   if (decoded.type !== 'unknown') return undefined
   const payload = decoded.data as Record<string, unknown> | undefined
   const code = traeCodeOf(payload)
-  if (decoded.event !== 'error' && !(code !== undefined && (code >= 4000 || KNOWN_FAILURE_CODES.has(code)))) return undefined
+  if (decoded.event !== 'error' && !(typeof code === 'number' && (code >= 4000 || KNOWN_FAILURE_CODES.has(code)))) return undefined
   return {
     ...code === undefined ? {} : { code },
     message: typeof payload?.['message'] === 'string' ? payload['message'] : '',
@@ -880,7 +891,7 @@ function replayTraeSource(
  */
 async function openTraeSource(response: Response): Promise<
   | { ok: true; source: ReadableStream<Uint8Array>; residueOnly: boolean }
-  | { ok: false; status: number; kind: TraeUpstreamErrorKind; message: string }
+  | { ok: false; status: number; kind: TraeUpstreamErrorKind; message: string; code?: string }
 > {
   const body = response.body
   if (body === null) return { ok: false, status: 502, kind: 'server', message: 'Trae upstream returned no response body' }
@@ -946,6 +957,7 @@ async function openTraeSource(response: Response): Promise<
             ok: false,
             ...classifyTraeFailure(failure),
             message: describeTraeFailure(failure),
+            ...typeof failure.code === 'string' ? { code: failure.code } : {},
             ...isAgentV3IncompleteFailure(failure) ? { incomplete: true } : {},
           }
         }

@@ -27,6 +27,7 @@
 import { execFileSync } from 'node:child_process'
 import { createCipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
 import { cpus } from 'node:os'
+import { isToolCallFinishReason } from './empty-tool-call-guard.ts'
 import { traeAccountId, type TraeCredential } from './credential.ts'
 import type { TraeIdentity } from './identity.ts'
 import { buildTraeHeaders, traeEndpoint, TRAE_CN_AGENT_TASK_PATH } from './protocol.ts'
@@ -1121,7 +1122,9 @@ function mapFinishReason(reason: unknown): string {
   if (value === 'end_turn') return 'stop'
   if (value === 'tool_use') return 'tool_calls'
   if (value === 'max_tokens') return 'length'
-  if (['stop', 'length', 'tool_calls', 'content_filter', 'network_error'].includes(value)) return value
+  // Keep single-tool aliases intact so the empty-tool-call guard can see that
+  // the upstream promised a tool call (folding them into `stop` hid the defect).
+  if (['stop', 'length', 'tool_calls', 'tool_call', 'function_call', 'content_filter', 'network_error'].includes(value)) return value
   return 'stop'
 }
 
@@ -1271,7 +1274,10 @@ export function translateAgentV3Response(response: Response, allowedNames: Reado
         }
         if (sawText) {
           flushUsage()
-          enqueue(`event: done\ndata: ${JSON.stringify({ finish_reason: hardStop ? terminalReason : 'stop' })}\n\n`)
+          // Preserve an empty tool-call terminal so the shared empty-tool-call
+          // guard can reject it instead of silently turning it into `stop`.
+          const doneReason = hardStop || isToolCallFinishReason(terminalReason) ? terminalReason : 'stop'
+          enqueue(`event: done\ndata: ${JSON.stringify({ finish_reason: doneReason })}\n\n`)
           return
         }
         emitError({

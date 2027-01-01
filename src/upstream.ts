@@ -17,7 +17,7 @@ export type TraeChatResult =
    * along so that decision is made where the request body is still in hand.
    */
   | { ok: true; response: Response; residueOnly?: boolean }
-  | { ok: false; status: number; kind: TraeUpstreamErrorKind; message: string; incomplete?: boolean }
+  | { ok: false; status: number; kind: TraeUpstreamErrorKind; code?: string; message: string; incomplete?: boolean }
 
 /**
  * A failure Trae reported INSIDE an already-200 SSE body, once the answer has
@@ -42,7 +42,7 @@ export class TraeStreamFailure extends Error {
     message: string,
     readonly kind: TraeUpstreamErrorKind,
     readonly status: number,
-    readonly traeCode?: number,
+    readonly traeCode?: number | string,
   ) {
     super(message)
   }

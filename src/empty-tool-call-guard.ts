@@ -1,0 +1,483 @@
+import { SseDecoder, type SseEvent } from './sse.ts'
+import type { TraeChatResult } from './upstream.ts'
+
+/**
+ * Error code returned when an upstream turn ends with a tool-call finish
+ * reason but no tool calls, even after the single allowed retry.
+ */
+export const EMPTY_TOOL_CALLS_AFTER_RETRY = 'EMPTY_TOOL_CALLS_AFTER_RETRY'
+
+/**
+ * Error event code used when the empty tool-call defect is only discovered
+ * after visible output has already been released to the client (so the turn
+ * can no longer be retried without duplicating streamed output).
+ */
+export const EMPTY_TOOL_CALLS_STREAMED = 'EMPTY_TOOL_CALLS'
+
+/**
+ * Whether a finish reason promises tool calls. Include the common upstream
+ * aliases (`tool_use`, `function_call`, `tool_call`) in addition to OpenAI's
+ * `tool_calls`.
+ */
+export function isToolCallFinishReason(value: unknown): boolean {
+  const reason = String(value ?? '').trim().toLowerCase()
+  return reason === 'tool_calls' || reason === 'tool_call' || reason === 'tool_use' || reason === 'function_call'
+}
+
+export interface EmptyToolCallGuardOptions {
+  /** Re-run the exact same logical request once. */
+  retry: () => Promise<TraeChatResult | undefined>
+  /** Route label for diagnostics (`v5`, `v3`, ...). */
+  route: string
+  signal?: AbortSignal | undefined
+  log?: ((message: string, detail?: unknown) => void) | undefined
+}
+
+interface InspectionState {
+  sawToolCall: boolean
+}
+
+type EventAction =
+  | { kind: 'continue' }
+  | { kind: 'release' }
+  | { kind: 'empty'; finishReason: string }
+
+function jsonObjectOf(data: string): Record<string, unknown> | undefined {
+  try {
+    const parsed = JSON.parse(data) as unknown
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+    return parsed as Record<string, unknown>
+  } catch {
+    return undefined
+  }
+}
+
+function classifySseEvent(event: SseEvent, state: InspectionState): EventAction {
+  const name = event.event ?? ''
+
+  if (name === 'error') {
+    const record = jsonObjectOf(event.data)
+    const extraRaw = record?.['extra']
+    const extra = typeof extraRaw === 'object' && extraRaw !== null && !Array.isArray(extraRaw)
+      ? extraRaw as Record<string, unknown>
+      : undefined
+    // agent-v3's translator reports a no-content terminal as an incomplete
+    // error instead of `done`. Recognize the tool-call shaped one as the same
+    // empty tool-call defect so the shared guard covers the v3 fallback path.
+    if (extra?.['agentV3Incomplete'] === true && isToolCallFinishReason(extra['finish_reason']) && !state.sawToolCall) {
+      return { kind: 'empty', finishReason: String(extra['finish_reason']) }
+    }
+    return { kind: 'release' }
+  }
+
+  if (name === 'done' || name === 'turn_completion' || name === 'chat_done') {
+    const record = jsonObjectOf(event.data)
+    const rawReason = record?.['finish_reason'] ?? record?.['stop_reason']
+    const reason = typeof rawReason === 'string' && rawReason !== ''
+      ? rawReason
+      : event.data === '[DONE]' ? 'stop' : ''
+    if (isToolCallFinishReason(reason) && !state.sawToolCall) {
+      return { kind: 'empty', finishReason: reason }
+    }
+    return { kind: 'release' }
+  }
+
+  if (name === '' && event.data === '[DONE]') return { kind: 'release' }
+
+  if (name === 'tool_call') {
+    if (jsonObjectOf(event.data) !== undefined) {
+      state.sawToolCall = true
+      return { kind: 'release' }
+    }
+    return { kind: 'continue' }
+  }
+
+  if (name === 'output' || name === 'message' || name === 'thought') {
+    const record = jsonObjectOf(event.data)
+    if (record === undefined) return { kind: 'continue' }
+    const toolCalls = record['tool_calls']
+    if (Array.isArray(toolCalls) && toolCalls.length > 0) {
+      state.sawToolCall = true
+      return { kind: 'release' }
+    }
+    for (const key of ['response', 'content', 'message', 'thought']) {
+      const value = record[key]
+      if (typeof value === 'string' && value !== '') {
+        return { kind: 'release' }
+      }
+    }
+    return { kind: 'continue' }
+  }
+
+  return { kind: 'continue' }
+}
+
+interface TextDecoderLike {
+  decode: (input?: Uint8Array, options?: { stream?: boolean }) => string
+}
+
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true
+}
+
+function encodeSseEvent(event: SseEvent): string {
+  const lines: string[] = []
+  if (event.event !== undefined && event.event !== '') lines.push(`event: ${event.event}`)
+  for (const line of event.data.split('\n')) lines.push(`data: ${line}`)
+  return `${lines.join('\n')}\n\n`
+}
+
+function erroredResponseLike(response: Response, error: unknown): Response {
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.error(error)
+    },
+  })
+  return new Response(stream, { status: response.status, statusText: response.statusText, headers: response.headers })
+}
+
+function isUsageEvent(event: SseEvent): boolean {
+  const name = event.event ?? ''
+  return name === 'token_usage' || name === 'v5_usage_meta'
+}
+
+function isTerminalEvent(event: SseEvent): boolean {
+  const name = event.event ?? ''
+  return name === 'done' || name === 'turn_completion' || name === 'chat_done' || (name === '' && event.data === '[DONE]')
+}
+
+/**
+ * Build a replay stream once the prefix looks safe to forward. It still
+ * watches the rest for a terminal `tool_calls` without any tool call: if one
+ * appears after visible output has already gone out, replace the terminal with
+ * an explicit error event instead of letting the client mistake it for a
+ * normal empty finish. Usage frames are held until the terminal is known so an
+ * error/anomaly turn never forwards usage for a turn it did not complete.
+ */
+function guardedResponse(
+  source: Response,
+  heldEvents: readonly SseEvent[],
+  pendingEvents: readonly SseEvent[],
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  decoder: TextDecoderLike,
+  sse: SseDecoder,
+  state: InspectionState,
+): Response {
+  const encoder = new TextEncoder()
+  let cancelled = false
+
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const pendingUsage: SseEvent[] = []
+      let dropUsage = false
+      const emit = (event: SseEvent): void => {
+        controller.enqueue(encoder.encode(encodeSseEvent(event)))
+      }
+      const flushPendingUsage = (): void => {
+        for (const event of pendingUsage.splice(0)) emit(event)
+      }
+      const dropPendingUsage = (): void => {
+        pendingUsage.length = 0
+        dropUsage = true
+      }
+      const emitEmptyAfterOutput = (reason: string): void => {
+        dropPendingUsage()
+        emit({
+          event: 'error',
+          data: JSON.stringify({
+            code: EMPTY_TOOL_CALLS_STREAMED,
+            message: `Trae returned finish_reason=${reason} with no tool_calls after output was already streamed`,
+            extra: { finish_reason: reason },
+          }),
+        })
+      }
+      const transmit = async (event: SseEvent): Promise<boolean> => {
+        const action = classifySseEvent(event, state)
+        if (action.kind === 'empty') {
+          emitEmptyAfterOutput(action.finishReason)
+          return false
+        }
+        if (isUsageEvent(event)) {
+          if (!dropUsage) pendingUsage.push(event)
+          return true
+        }
+        if ((event.event ?? '') === 'error') {
+          dropPendingUsage()
+          emit(event)
+          return true
+        }
+        if (isTerminalEvent(event)) flushPendingUsage()
+        emit(event)
+        return true
+      }
+      const finish = async (cancelReader: boolean): Promise<void> => {
+        if (cancelReader) await reader.cancel().catch(() => {})
+        if (!dropUsage) flushPendingUsage()
+        if (!cancelled) controller.close()
+      }
+      try {
+        for (const event of heldEvents) {
+          if (cancelled) return
+          if (!await transmit(event)) {
+            await finish(true)
+            return
+          }
+        }
+        for (const event of pendingEvents) {
+          if (cancelled) return
+          if (!await transmit(event)) {
+            await finish(true)
+            return
+          }
+        }
+        while (!cancelled) {
+          const next = await reader.read()
+          if (next.done) {
+            const tailText = decoder.decode()
+            const tailEvents = tailText === '' ? [] : sse.push(tailText)
+            tailEvents.push(...sse.finish())
+            for (const event of tailEvents) {
+              if (!await transmit(event)) {
+                await finish(true)
+                return
+              }
+            }
+            await finish(false)
+            return
+          }
+          const text = decoder.decode(next.value, { stream: true })
+          for (const event of sse.push(text)) {
+            if (!await transmit(event)) {
+              await finish(true)
+              return
+            }
+          }
+        }
+      } catch (error) {
+        if (!cancelled) controller.error(error)
+      }
+    },
+    cancel(reason) {
+      cancelled = true
+      return reader.cancel(reason).catch(() => {})
+    },
+  })
+
+  return new Response(stream, { status: source.status, statusText: source.statusText, headers: source.headers })
+}
+
+type InspectionResult =
+  | { kind: 'normal'; response: Response }
+  | { kind: 'empty'; finishReason: string }
+  | { kind: 'aborted' }
+
+type AbortableRead =
+  | { aborted: true }
+  | { aborted: false; result: Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']>> }
+
+/**
+ * Race one stream read against the caller's abort signal so an aborted
+ * request is reported as CLIENT_ABORTED instead of being mistaken for a clean
+ * empty stream (which would trigger an extra retry and double the wait).
+ */
+function readWithAbort(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal: AbortSignal | undefined,
+): Promise<AbortableRead> {
+  if (signal === undefined) {
+    return reader.read().then(result => ({ aborted: false as const, result }))
+  }
+  if (signal.aborted) return Promise.resolve({ aborted: true as const })
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const cleanup = (): void => { signal.removeEventListener('abort', onAbort) }
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve({ aborted: true })
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    reader.read().then(
+      (result) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve({ aborted: false, result })
+      },
+      (error: unknown) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(error)
+      },
+    )
+  })
+}
+
+/**
+ * Read only until the stream produces something the client can act on (visible
+ * text, a tool call, or an error) or reaches its terminal event. Reasoning-only
+ * prefixes and internal `v5_session` events are held in memory: that is what
+ * lets a discarded empty tool-call turn avoid advancing the gateway's session
+ * state. Normal answers release as soon as visible text or a tool call arrives,
+ * so streaming is preserved.
+ */
+async function inspectResponse(response: Response, signal: AbortSignal | undefined): Promise<InspectionResult> {
+  if (isAborted(signal)) {
+    await response.body?.cancel().catch(() => {})
+    return { kind: 'aborted' }
+  }
+  const body = response.body
+  if (body === null) return { kind: 'normal', response }
+
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  const sse = new SseDecoder()
+  const state: InspectionState = { sawToolCall: false }
+  const heldEvents: SseEvent[] = []
+
+  const inspectEvents = (events: readonly SseEvent[]): InspectionResult | undefined => {
+    for (let index = 0; index < events.length; index += 1) {
+      const event = events[index]
+      if (event === undefined) continue
+      const action = classifySseEvent(event, state)
+      if (action.kind === 'empty') {
+        return { kind: 'empty', finishReason: action.finishReason }
+      }
+      heldEvents.push(event)
+      if (action.kind === 'release') {
+        const pending = events.slice(index + 1)
+        return {
+          kind: 'normal',
+          response: guardedResponse(response, heldEvents, pending, reader, decoder, sse, state),
+        }
+      }
+    }
+    return undefined
+  }
+
+  try {
+    while (true) {
+      const outcome = await readWithAbort(reader, signal)
+      if (outcome.aborted || isAborted(signal)) {
+        await reader.cancel().catch(() => {})
+        return { kind: 'aborted' }
+      }
+      const next = outcome.result
+      if (next.done) {
+        const tailText = decoder.decode()
+        const tailEvents = tailText === '' ? [] : sse.push(tailText)
+        tailEvents.push(...sse.finish())
+        const inspected = inspectEvents(tailEvents)
+        if (isAborted(signal)) {
+          if (inspected?.kind === 'normal') await inspected.response.body?.cancel().catch(() => {})
+          await reader.cancel().catch(() => {})
+          return { kind: 'aborted' }
+        }
+        if (inspected !== undefined) {
+          if (inspected.kind === 'empty') await reader.cancel().catch(() => {})
+          return inspected
+        }
+        return {
+          kind: 'normal',
+          response: guardedResponse(response, heldEvents, [], reader, decoder, sse, state),
+        }
+      }
+      const text = decoder.decode(next.value, { stream: true })
+      const inspected = inspectEvents(sse.push(text))
+      if (isAborted(signal)) {
+        if (inspected?.kind === 'normal') await inspected.response.body?.cancel().catch(() => {})
+        await reader.cancel().catch(() => {})
+        return { kind: 'aborted' }
+      }
+      if (inspected !== undefined) {
+        if (inspected.kind === 'empty') await reader.cancel().catch(() => {})
+        return inspected
+      }
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {})
+    if (isAborted(signal)) return { kind: 'aborted' }
+    return { kind: 'normal', response: erroredResponseLike(response, error) }
+  }
+}
+
+function abortedResult(): TraeChatResult {
+  return { ok: false, status: 499, kind: 'client', code: 'CLIENT_ABORTED', message: 'request aborted' }
+}
+
+function emptyAfterRetry(finishReason: string): TraeChatResult {
+  return {
+    ok: false,
+    status: 502,
+    kind: 'server',
+    code: EMPTY_TOOL_CALLS_AFTER_RETRY,
+    message: `Trae returned finish_reason=${finishReason} with no tool_calls after one retry (EMPTY_TOOL_CALLS_AFTER_RETRY)`,
+  }
+}
+
+/**
+ * Guard an upstream turn against the empty tool-call defect: finish reason
+ * promises tools, but no tool call was emitted. Retry the same request exactly
+ * once; a second empty turn becomes an explicit server error. Never fabricates
+ * a tool call and never forwards the discarded attempt's events (including
+ * `v5_session`), so the caller's session state is not polluted.
+ */
+export async function guardEmptyToolCallTurn(
+  first: TraeChatResult,
+  options: EmptyToolCallGuardOptions,
+): Promise<TraeChatResult> {
+  if (!first.ok || first.response.body === null) return first
+  const firstCheck = await inspectResponse(first.response, options.signal)
+  if (firstCheck.kind === 'aborted' || isAborted(options.signal)) {
+    if (firstCheck.kind === 'normal') await firstCheck.response.body?.cancel().catch(() => {})
+    return abortedResult()
+  }
+  if (firstCheck.kind === 'normal') return { ...first, response: firstCheck.response }
+
+  options.log?.(`Trae returned finish_reason=${firstCheck.finishReason} with no tool_calls; retrying the same request once`, {
+    route: options.route,
+    finishReason: firstCheck.finishReason,
+  })
+
+  let second: TraeChatResult | undefined
+  try {
+    second = await options.retry()
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    return {
+      ok: false,
+      status: 502,
+      kind: 'server',
+      code: EMPTY_TOOL_CALLS_AFTER_RETRY,
+      message: `Trae returned finish_reason=${firstCheck.finishReason} with no tool_calls and the single retry failed: ${detail}`,
+    }
+  }
+  if (isAborted(options.signal)) return abortedResult()
+  if (second === undefined) {
+    return {
+      ok: false,
+      status: 502,
+      kind: 'server',
+      code: EMPTY_TOOL_CALLS_AFTER_RETRY,
+      message: `Trae returned finish_reason=${firstCheck.finishReason} with no tool_calls and the single retry returned no response`,
+    }
+  }
+  if (!second.ok) return second
+  if (second.response.body === null) return second
+
+  const secondCheck = await inspectResponse(second.response, options.signal)
+  if (secondCheck.kind === 'aborted' || isAborted(options.signal)) {
+    if (secondCheck.kind === 'normal') await secondCheck.response.body?.cancel().catch(() => {})
+    return abortedResult()
+  }
+  if (secondCheck.kind === 'empty') {
+    options.log?.(`Trae returned finish_reason=${secondCheck.finishReason} with no tool_calls again after one retry`, {
+      route: options.route,
+      finishReason: secondCheck.finishReason,
+    })
+    return emptyAfterRetry(secondCheck.finishReason)
+  }
+  return { ...second, response: secondCheck.response }
+}

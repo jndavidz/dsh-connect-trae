@@ -5,6 +5,11 @@
  * See README.md for the contract, build/test commands and attribution.
  */
 export { createTraeTransport } from './transport.ts'
+export {
+  EMPTY_TOOL_CALLS_AFTER_RETRY,
+  EMPTY_TOOL_CALLS_STREAMED,
+  isToolCallFinishReason,
+} from '../../src/empty-tool-call-guard.ts'
 export type {
   TraeFingerprint,
   TraeTokenInput,

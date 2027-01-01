@@ -5,6 +5,7 @@
  * See README.md for the contract, build/test commands and attribution.
  */
 export { createTraeTransport } from './transport.ts';
+export { EMPTY_TOOL_CALLS_AFTER_RETRY, EMPTY_TOOL_CALLS_STREAMED, isToolCallFinishReason, } from '../../src/empty-tool-call-guard.ts';
 export type { TraeFingerprint, TraeTokenInput, TraeTokenObject, TraeTransport, TraeTransportOptions, } from './transport.ts';
 export { buildExecToolsContent, DEFAULT_EXEC_ENVELOPE, EXEC_ENVELOPE_VARIANTS, EXEC_TOOLS_NAME, normalizeExecEnvelopeVariant, } from '../../src/exec-envelope.ts';
 export type { ExecEnvelopePart, ExecEnvelopeVariant } from '../../src/exec-envelope.ts';

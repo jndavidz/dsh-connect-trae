@@ -5,6 +5,7 @@
  * See README.md for the contract, build/test commands and attribution.
  */
 export { createTraeTransport } from "./transport.js";
+export { EMPTY_TOOL_CALLS_AFTER_RETRY, EMPTY_TOOL_CALLS_STREAMED, isToolCallFinishReason, } from "../../src/empty-tool-call-guard.js";
 // exec_tools completion envelope（网关与协议核心共用的唯一实现）。
 export { buildExecToolsContent, DEFAULT_EXEC_ENVELOPE, EXEC_ENVELOPE_VARIANTS, EXEC_TOOLS_NAME, normalizeExecEnvelopeVariant, } from "../../src/exec-envelope.js";
 // Credential types + pure account-id helpers (DSH-free split of auth.ts).
