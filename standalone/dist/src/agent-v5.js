@@ -1575,6 +1575,8 @@ function translateV5Response(initial, context) {
                             finishReason = String(d['finish_reason'] ?? d['stop_reason'] ?? (status === 'completed' ? 'stop' : ''));
                         }
                     };
+                    const readStartedAt = Date.now();
+                    let idleTimedOut = false;
                     try {
                         for (;;) {
                             if (closed)
@@ -1587,8 +1589,10 @@ function translateV5Response(initial, context) {
                                 }),
                             ]).finally(() => { if (timer !== undefined)
                                 clearTimeout(timer); }).catch((error) => {
-                                if (error instanceof Error && error.message === 'v5-idle-timeout')
+                                if (error instanceof Error && error.message === 'v5-idle-timeout') {
+                                    idleTimedOut = true;
                                     return { done: true, value: undefined };
+                                }
                                 throw error;
                             });
                             if (next.done) {
@@ -1653,7 +1657,16 @@ function translateV5Response(initial, context) {
                         return;
                     }
                     if (stalled || finishReason === '') {
-                        emitError(`Trae v5 模型未在限定时间内给出有效回复（${context.modelLabel}）`, 'V5_STALL', { extra: { v5Stall: true } });
+                        const stallReason = idleTimedOut ? 'idle_timeout' : 'eof_without_completion';
+                        emitError(`Trae v5 模型未在限定时间内给出有效回复（${context.modelLabel}）`, 'V5_STALL', {
+                            extra: {
+                                v5Stall: true,
+                                stallReason,
+                                readElapsedMs: Date.now() - readStartedAt,
+                                emittedOutput: emittedVisible,
+                                finishReason: finishReason || '',
+                            },
+                        });
                         closed = true;
                         controller.close();
                         return;

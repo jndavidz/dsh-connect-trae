@@ -241,6 +241,9 @@ describe('runTraeAgentV5Chat', () => {
     const text = await readSsePayload(result.response)
     expect(text).toContain('partial parent answer')
     expect(text).toContain('V5_STALL')
+    expect(text).toContain('"stallReason":"eof_without_completion"')
+    expect(text).toContain('"emittedOutput":true')
+    expect(text).toContain('"finishReason":""')
     expect(text).not.toContain('"finish_reason":"stop"')
   })
 

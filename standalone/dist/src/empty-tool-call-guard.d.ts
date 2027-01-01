@@ -24,6 +24,7 @@ export interface EmptyToolCallGuardOptions {
     signal?: AbortSignal | undefined;
     log?: ((message: string, detail?: unknown) => void) | undefined;
 }
+export type EmptyToolCallGuardBranch = 'discard_retry' | 'retry_exhausted' | 'streamed_error' | 'retry_failed';
 /**
  * Guard an upstream turn against the empty tool-call defect: finish reason
  * promises tools, but no tool call was emitted. Retry the same request exactly

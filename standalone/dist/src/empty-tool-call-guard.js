@@ -19,6 +19,30 @@ export function isToolCallFinishReason(value) {
     const reason = String(value ?? '').trim().toLowerCase();
     return reason === 'tool_calls' || reason === 'tool_call' || reason === 'tool_use' || reason === 'function_call';
 }
+function guardEventMessage(detail) {
+    const head = `Trae returned finish_reason=${detail.finishReason} with no tool_calls`;
+    if (detail.branch === 'discard_retry')
+        return `${head}; retrying the same request once`;
+    if (detail.branch === 'retry_exhausted')
+        return `${head} again after one retry`;
+    if (detail.branch === 'streamed_error')
+        return `${head} after output was already streamed`;
+    return `${head} and the single retry failed${detail.failure ? ` (${detail.failure})` : ''}`;
+}
+function makeGuardReporter(options) {
+    return (detail) => {
+        try {
+            options.log?.(guardEventMessage(detail), {
+                event: 'empty_tool_call_guard',
+                route: options.route,
+                ...detail,
+            });
+        }
+        catch {
+            /* 日志异常绝不能影响响应/重试流程 */
+        }
+    };
+}
 function jsonObjectOf(data) {
     try {
         const parsed = JSON.parse(data);
@@ -120,9 +144,10 @@ function isTerminalEvent(event) {
  * normal empty finish. Usage frames are held until the terminal is known so an
  * error/anomaly turn never forwards usage for a turn it did not complete.
  */
-function guardedResponse(source, heldEvents, pendingEvents, reader, decoder, sse, state) {
+function guardedResponse(source, heldEvents, pendingEvents, reader, decoder, sse, state, report, attempt) {
     const encoder = new TextEncoder();
     let cancelled = false;
+    let reportedEmpty = false;
     const stream = new ReadableStream({
         async start(controller) {
             const pendingUsage = [];
@@ -139,6 +164,17 @@ function guardedResponse(source, heldEvents, pendingEvents, reader, decoder, sse
                 dropUsage = true;
             };
             const emitEmptyAfterOutput = (reason) => {
+                if (!reportedEmpty) {
+                    reportedEmpty = true;
+                    report({
+                        branch: 'streamed_error',
+                        finishReason: reason,
+                        visibleOutput: true,
+                        errorCode: EMPTY_TOOL_CALLS_STREAMED,
+                        upstreamStatus: source.status,
+                        attempt,
+                    });
+                }
                 dropPendingUsage();
                 emit({
                     event: 'error',
@@ -276,7 +312,7 @@ function readWithAbort(reader, signal) {
  * state. Normal answers release as soon as visible text or a tool call arrives,
  * so streaming is preserved.
  */
-async function inspectResponse(response, signal) {
+async function inspectResponse(response, signal, report, attempt) {
     if (isAborted(signal)) {
         await response.body?.cancel().catch(() => { });
         return { kind: 'aborted' };
@@ -303,7 +339,7 @@ async function inspectResponse(response, signal) {
                 const pending = events.slice(index + 1);
                 return {
                     kind: 'normal',
-                    response: guardedResponse(response, heldEvents, pending, reader, decoder, sse, state),
+                    response: guardedResponse(response, heldEvents, pending, reader, decoder, sse, state, report, attempt),
                 };
             }
         }
@@ -335,7 +371,7 @@ async function inspectResponse(response, signal) {
                 }
                 return {
                     kind: 'normal',
-                    response: guardedResponse(response, heldEvents, [], reader, decoder, sse, state),
+                    response: guardedResponse(response, heldEvents, [], reader, decoder, sse, state, report, attempt),
                 };
             }
             const text = decoder.decode(next.value, { stream: true });
@@ -382,7 +418,8 @@ function emptyAfterRetry(finishReason) {
 export async function guardEmptyToolCallTurn(first, options) {
     if (!first.ok || first.response.body === null)
         return first;
-    const firstCheck = await inspectResponse(first.response, options.signal);
+    const report = makeGuardReporter(options);
+    const firstCheck = await inspectResponse(first.response, options.signal, report, 1);
     if (firstCheck.kind === 'aborted' || isAborted(options.signal)) {
         if (firstCheck.kind === 'normal')
             await firstCheck.response.body?.cancel().catch(() => { });
@@ -390,9 +427,12 @@ export async function guardEmptyToolCallTurn(first, options) {
     }
     if (firstCheck.kind === 'normal')
         return { ...first, response: firstCheck.response };
-    options.log?.(`Trae returned finish_reason=${firstCheck.finishReason} with no tool_calls; retrying the same request once`, {
-        route: options.route,
+    report({
+        branch: 'discard_retry',
         finishReason: firstCheck.finishReason,
+        visibleOutput: false,
+        upstreamStatus: first.response.status,
+        attempt: 1,
     });
     let second;
     try {
@@ -400,6 +440,14 @@ export async function guardEmptyToolCallTurn(first, options) {
     }
     catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
+        report({
+            branch: 'retry_failed',
+            finishReason: firstCheck.finishReason,
+            visibleOutput: false,
+            errorCode: EMPTY_TOOL_CALLS_AFTER_RETRY,
+            attempt: 2,
+            failure: 'exception',
+        });
         return {
             ok: false,
             status: 502,
@@ -411,6 +459,14 @@ export async function guardEmptyToolCallTurn(first, options) {
     if (isAborted(options.signal))
         return abortedResult();
     if (second === undefined) {
+        report({
+            branch: 'retry_failed',
+            finishReason: firstCheck.finishReason,
+            visibleOutput: false,
+            errorCode: EMPTY_TOOL_CALLS_AFTER_RETRY,
+            attempt: 2,
+            failure: 'no_response',
+        });
         return {
             ok: false,
             status: 502,
@@ -419,20 +475,44 @@ export async function guardEmptyToolCallTurn(first, options) {
             message: `Trae returned finish_reason=${firstCheck.finishReason} with no tool_calls and the single retry returned no response`,
         };
     }
-    if (!second.ok)
+    if (!second.ok) {
+        report({
+            branch: 'retry_failed',
+            finishReason: firstCheck.finishReason,
+            visibleOutput: false,
+            errorCode: second.code === undefined ? 'UPSTREAM_ERROR' : String(second.code),
+            upstreamStatus: second.status,
+            attempt: 2,
+            failure: 'upstream_error',
+        });
         return second;
-    if (second.response.body === null)
+    }
+    if (second.response.body === null) {
+        report({
+            branch: 'retry_failed',
+            finishReason: firstCheck.finishReason,
+            visibleOutput: false,
+            errorCode: 'EMPTY_RESPONSE_BODY',
+            upstreamStatus: second.response.status,
+            attempt: 2,
+            failure: 'empty_body',
+        });
         return second;
-    const secondCheck = await inspectResponse(second.response, options.signal);
+    }
+    const secondCheck = await inspectResponse(second.response, options.signal, report, 2);
     if (secondCheck.kind === 'aborted' || isAborted(options.signal)) {
         if (secondCheck.kind === 'normal')
             await secondCheck.response.body?.cancel().catch(() => { });
         return abortedResult();
     }
     if (secondCheck.kind === 'empty') {
-        options.log?.(`Trae returned finish_reason=${secondCheck.finishReason} with no tool_calls again after one retry`, {
-            route: options.route,
+        report({
+            branch: 'retry_exhausted',
             finishReason: secondCheck.finishReason,
+            visibleOutput: false,
+            errorCode: EMPTY_TOOL_CALLS_AFTER_RETRY,
+            upstreamStatus: second.response.status,
+            attempt: 2,
         });
         return emptyAfterRetry(secondCheck.finishReason);
     }

@@ -1657,6 +1657,8 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
             }
           }
 
+          const readStartedAt = Date.now()
+          let idleTimedOut = false
           try {
             for (;;) {
               if (closed) break
@@ -1667,7 +1669,10 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
                   timer = setTimeout(() => reject(new Error('v5-idle-timeout')), Math.max(1_000, STALL_MS - (Date.now() - lastProgress)))
                 }),
               ]).finally(() => { if (timer !== undefined) clearTimeout(timer) }).catch((error: unknown) => {
-                if (error instanceof Error && error.message === 'v5-idle-timeout') return { done: true as const, value: undefined }
+                if (error instanceof Error && error.message === 'v5-idle-timeout') {
+                  idleTimedOut = true
+                  return { done: true as const, value: undefined }
+                }
                 throw error
               })
               if (next.done) { stalled = finishReason === '' && streamErr === undefined; break }
@@ -1719,7 +1724,16 @@ function translateV5Response(initial: Response, context: V5StreamContext): Respo
             return
           }
           if (stalled || finishReason === '') {
-            emitError(`Trae v5 模型未在限定时间内给出有效回复（${context.modelLabel}）`, 'V5_STALL', { extra: { v5Stall: true } })
+            const stallReason = idleTimedOut ? 'idle_timeout' : 'eof_without_completion'
+            emitError(`Trae v5 模型未在限定时间内给出有效回复（${context.modelLabel}）`, 'V5_STALL', {
+              extra: {
+                v5Stall: true,
+                stallReason,
+                readElapsedMs: Date.now() - readStartedAt,
+                emittedOutput: emittedVisible,
+                finishReason: finishReason || '',
+              },
+            })
             closed = true
             controller.close()
             return
